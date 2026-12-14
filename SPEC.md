@@ -18,6 +18,16 @@ me." the ambient-CDP design is declined, recorded in sections 5 and
 13 so it does not get re-proposed as a shortcut. spec only; no
 screenshot code exists yet, and it is not phase 1 work.
 
+amended again Dec 14, 2026 ~12:22 CST: oz ruled on two of the three
+screenshot open calls — headless by default, headful permitted when a
+capture genuinely needs it; and on retention, deleting is D but the
+principle protects what was already there, so a transient artifact
+the agent itself created is something it owns (principle 9, section
+5). oz then raised the loophole in his own principle — overwrite a
+system file, call the result your transient artifact, delete it —
+named provenance laundering and closed in principle 9, sections 5/6,
+and section 13. the standing-allowlist call remains open.
+
 ## 1. purpose
 
 let tacitus run commands and inspect files on oz's local machine (first
@@ -83,6 +93,22 @@ verified starting facts (Dec 14, 2026):
 8. **local kill switch.** oz can stop the service, revoke all grants,
    or rotate the token from the machine itself, without tacitus, the
    vm, or the network cooperating.
+9. **own transient artifacts are the agent's to delete; nothing else
+   is.** (oz, Dec 14, 2026: deleting is D, but "you aren't supposed
+   to delete anything that's already there if you create a transient
+   artifact then that's something you own.") ownership attaches to
+   an artifact's provenance, not its path or name. it holds only for
+   artifacts the agent created create-only (no overwrite) inside a
+   designated transient scope under the allow roots, with provenance
+   recorded in the audit ledger at creation, and only while the file
+   still matches that record. overwriting or replacing a pre-existing
+   file is itself a U/D act on that file and never converts it into
+   an agent-owned transient artifact; anything outside transient
+   scope can never become one, however it was produced. deletion
+   under this principle is audit-logged and needs no D grant;
+   everything not provably agent-owned this way stays D-gated,
+   exactly as before. this is a general principle; screenshot
+   retention (section 5) is its first application.
 
 ## 3. architecture
 
@@ -142,6 +168,7 @@ a grant with a clock on it.
   "paths": ["C:\\Users\\oz\\Downloads"],
   "tools": ["file_delete", "exec"],
   "urls": ["https://*.casuconsulto.click"],
+  "headful": false,
   "issued_by": "oz-local-cli",
   "issued_at": "2026-12-14T11:30:00-06:00",
   "expires_at": "2026-12-14T12:00:00-06:00",
@@ -164,6 +191,10 @@ a grant with a clock on it.
   (`--urls standing`); it exposes nothing by itself. any url outside
   the standing list needs the grant to name it explicitly — oz
   issuing the grant locally is the approval, same as paths.
+- `headful`: screenshot only, default false. a grant must opt in
+  (`"headful": true` at issuance, locally) before any capture under
+  it may run headful; the per-capture request and its stated need
+  are in section 5. a grant without it is headless-only, full stop.
 - `reason`: required, human-readable, lands in the audit log.
 
 ### issuance channels, in trust order
@@ -234,6 +265,14 @@ channel; the tools appear. the asking happens in the open.
 - `dir_delete` — empty dirs by default; recursive requires the grant
   to name that exact path.
 
+the one deletion that needs no D grant is not a tool at all: the
+agent's internal cleanup of its own transient artifacts under
+principle 9 (screenshot retention, section 5). it exposes no MCP
+delete surface, accepts no caller-supplied path, and can only ever
+remove files whose audit-ledger provenance proves the agent created
+them create-only inside transient scope. `file_delete` semantics
+for everything else are unchanged.
+
 ### exec — the honest exception
 
 generic command execution cannot be classified into C/U/D; a shell
@@ -284,9 +323,26 @@ the browser instance is the whole safety story:
   browser hands over cookies and script execution in every tab.
   modern Chrome requiring a non-default `--user-data-dir` for
   `--remote-debugging-port` is that same lesson, enforced upstream.
-- **headless by default** (`--headless=new`), which also fits the
-  service account having no interactive desktop session. headful-
-  offscreen is an open oz call (section 12), not the default.
+- **headless by default; headful only on stated need** (oz ruling,
+  Dec 14, 2026: "if you need a [headful] session you can use one,
+  but we could do headless by default that one's going to depend on
+  what you need"). headless (`--headless=new`) is the default and
+  fits the service account having no interactive desktop session.
+  headful is a per-capture option, never ambient: the grant must
+  opt in (`"headful": true`, section 4), the capture request must
+  set `headful=true` with a `headful_reason` naming the concrete
+  need, and both land in the audit entry. need means headless
+  rendering is wrong for the thing being verified — gpu/canvas/
+  webgl output, font rendering, device-emulation fidelity, a
+  headless-only rendering bug — not convenience or curiosity.
+  headful changes nothing else: same dedicated throwaway profile,
+  same loopback-only ephemeral CDP, same per-capture teardown. it
+  is not oz's session or profile; the declined ambient design stays
+  declined. because a headful window runs in oz's desktop session,
+  the implementation must keep it offscreen or minimized with no
+  focus theft and no visible flash over oz's work; if it cannot do
+  that from the service account without weakening the account's
+  containment, the capture refuses rather than improvising.
 - **launched per capture, torn down after.** no pooled browser, no
   lingering debugging port. CDP binds `127.0.0.1` only
   (`--remote-debugging-address=127.0.0.1`) on an ephemeral port
@@ -322,11 +378,18 @@ inputs, all capped server-side:
   `delay_ms` capped at 10000. no wait-for-selector in v1 — that is
   dom access creeping in. hard timeout default 30s, max 60s; on
   timeout the browser process tree is killed and the refusal audits.
-- output: png under the grant's `paths` scope and the allow roots
-  (section 6), default a captures directory inside an allow root.
-  caller may name the file; the agent never overwrites (C semantics
-  — existing path refuses), generating a timestamped name when none
-  is given. png capped at 10mb; over the cap refuses with metadata.
+- `headful`: boolean, default false; true requires the grant's
+  `headful` opt-in and a non-empty `headful_reason` (above), else
+  the capture refuses and audits.
+- output: png inside the designated captures directory (transient
+  scope, section 6) under the grant's `paths` scope and the allow
+  roots. caller may name the file; creation is create-only
+  (O_EXCL-equivalent — existing path refuses, C semantics, no
+  overwrite ever), generating a timestamped name when none is
+  given. png capped at 10mb; over the cap refuses with metadata.
+  symlinks/reparse points are not followed on create: if any path
+  component inside the captures directory is one, the capture
+  refuses rather than writing through it.
 - rate: one capture at a time, max 10 per minute. this is a
   verification tool, not a rendering farm.
 
@@ -339,6 +402,44 @@ text-only; the file is on oz's disk for oz). no script injection or
 eval tool, no cookie or session access, no dom readout — if a future
 need wants those, it is a new tool with its own classification
 argument, not a screenshot flag.
+
+retention, under principle 9 (oz ruling, Dec 14, 2026): captures
+are transient artifacts the agent owns. at creation the audit entry
+records provenance — canonical path, sha256, byte size, creating
+tool and grant id, timestamp — and that record is the ownership
+title. default retention: keep the newest 50 agent-created captures
+and none older than 30 days, whichever bound bites first (config
+may tighten or loosen it locally; it is oz's disk). cleanup runs
+internally after a successful capture and at agent startup, needs
+no D grant, hard-deletes only files that still match their
+provenance record exactly (same canonical path inside the captures
+directory, regular file, not a symlink/reparse point, hash and size
+unchanged), and audit-logs every deletion. a capture oz wants to
+keep, he copies or moves out of the captures directory; once moved
+it is his file, not a transient artifact, and this rule can never
+touch it.
+
+provenance laundering — the named attack on this rule, raised by
+oz himself minutes after stating the principle: "what if i somehow
+find a way to overwrite /etc/hosts — i created that transient hosts
+artifact so i can just delete it right? or same with /etc/passwd —
+granted this is a windows system but you get what i'm saying." the
+design closes it at every step. ownership attaches to provenance,
+not path or name. overwriting/replacing a pre-existing file is a
+U/D act on that file, gated as such, and never converts it into an
+agent-owned artifact — there is no sequence of tool calls that
+launders a system file (or any pre-existing file) into deletable
+transience. transient artifacts exist only where create-only
+creation inside designated transient scope made them; system paths
+and anything outside that scope can never become transient
+artifacts regardless of how they were produced. and if a capture
+file was replaced, modified externally, or swapped for a
+symlink/reparse point after creation, it no longer matches its
+provenance record: ownership is void, cleanup leaves it in place and
+audits the voiding, and deleting it from then on is ordinary
+D-gated `file_delete`. pre-existing files sitting in the captures
+directory are likewise never counted, never overwritten, and never
+deleted under this rule.
 
 ## 6. path policy
 
@@ -362,6 +463,14 @@ argument, not a screenshot flag.
   file tools — captures can never read their own profile back, and
   neither can anything else. capture output is an ordinary write:
   allow roots, grant `paths`, and canonicalization all apply.
+- **transient scope** (principle 9): designated directories under
+  the allow roots (the captures directory is the first) where
+  create-only creation confers agent ownership with audit-ledger
+  provenance. outside transient scope, no file is ever an agent-
+  owned transient artifact, however it was produced — system paths
+  included, categorically. symlinks/reparse points are not followed
+  on create or on own-artifact delete within transient scope; a
+  link in the path refuses the operation.
 
 ## 7. auth and transport
 
@@ -386,7 +495,12 @@ duration. grant issuance, expiry, and revocation are entries too.
 screenshot captures are entries in the same shape: actor, grant id,
 requested and final url, viewport, output path, byte size, result
 or refusal reason. a refused off-pattern redirect audits with the
-url it refused to follow.
+url it refused to follow. a headful capture's entry carries the
+headful flag and its stated need. capture creation entries carry
+the provenance record (path, sha256, size, tool, grant, timestamp)
+that principle 9 ownership rests on, and retention cleanup writes
+an entry per deletion — and per ownership voided by a provenance
+mismatch, with the mismatch named.
 `local-agent audit verify` checks the chain. if the audit log cannot
 be written, mutations refuse (principle 6).
 
@@ -441,8 +555,10 @@ be written, mutations refuse (principle 6).
   not phase 1 (it is not an R tool and phase 1 compiles in no write
   surface at all) and not in the first phase-2 cut, because the gate
   earns trust before a browser process is launched through it.
-  build: fixed-argv headless capture per section 5, url-pattern
-  grant scope, audit entries, gate tests (section 11). prove: oz
+  build: fixed-argv capture per section 5 (headless default,
+  grant-opted-in headful on stated need), url-pattern grant scope,
+  provenance-recorded retention cleanup, audit entries, gate tests
+  (section 11). prove: oz
   issues a 10-minute grant (`--verbs C --tools screenshot --urls
   standing --path <captures dir>`), tacitus captures a
   casuconsulto.click page at mobile viewport and sees the png in the
@@ -490,6 +606,22 @@ the gate is the product; tests target it first.
   and no browser process survives the capture or its timeout.
 - downloads attempted by the page produce no file; popup windows
   do not navigate the capture off-pattern.
+- headful capture without the grant's `headful` opt-in refuses;
+  with it but no `headful_reason` refuses; with both, the audit
+  entry carries flag and stated need, and the window never takes
+  focus or appears over oz's session.
+- retention: agent-created captures past the retention bound are
+  deleted by cleanup with an audit entry each, no D grant involved;
+  a pre-existing file placed in the captures directory is never
+  counted, overwritten, or deleted by cleanup.
+- provenance laundering: overwrite-then-delete is refused at the
+  overwrite (create-only, no overwrite in transient scope; U/D
+  gating elsewhere), and no resulting file is deletable under the
+  own-artifact rule. a capture modified externally after creation
+  fails its provenance hash — ownership void, cleanup leaves it,
+  deletion then requires a D grant. a capture swapped for a
+  symlink/reparse point likewise voids ownership and is not
+  followed or deleted by cleanup.
 
 ## 12. open oz calls
 
@@ -511,13 +643,20 @@ the gate is the product; tests target it first.
 - screenshot standing allowlist contents: `*.casuconsulto.click` +
   localhost dev servers proposed as the `--urls standing` preset.
   anything else oz wants pre-approved, or is that already too broad?
-- screenshot headless (proposed default) vs headful-offscreen: some
-  pages render differently headless, and a visible window is its own
-  transparency — but the service account has no desktop session, so
-  headful means running captures in oz's session, a real tradeoff.
-- capture retention: pngs accumulate in the captures directory and
-  the agent never auto-deletes (that would be D). keep forever and
-  oz cleans up, or a retention rule oz sets in config?
+
+resolved Dec 14, 2026 (oz, ~12:22 CST):
+
+- screenshot headless vs headful: headless by default; headful
+  permitted per-capture when a capture genuinely needs it, grant
+  opt-in plus stated need in the audit entry (section 5). "if you
+  need a [headful] session you can use one... depend on what you
+  need."
+- capture retention: captures are agent-owned transient artifacts
+  (principle 9); retention cleanup deletes the agent's own captures
+  past the bound without a D grant, audit-logged, provenance-
+  checked. deleting anything pre-existing stays D. oz raised the
+  provenance-laundering loophole in the same breath; closed in
+  sections 5/6/13.
 
 ## 13. risks, named plainly
 
@@ -550,6 +689,21 @@ the gate is the product; tests target it first.
   a future change relaxes any of them, it reopens the declined
   design and needs oz's explicit ruling with this paragraph read
   back to him.
+- **provenance laundering against the own-artifact rule.** oz
+  named this one himself (Dec 14, 2026), right after granting the
+  principle: overwrite a system file (`/etc/hosts`, `/etc/passwd` in
+  his example; the windows equivalents here), claim the result as
+  an agent-created transient artifact, delete it without a D grant.
+  the closures are structural, in principle 9 and sections 5/6:
+  ownership is provenance in the audit ledger, not path or name;
+  creation in transient scope is create-only, so there is no
+  overwrite to launder through, and overwriting anywhere else is
+  U/D-gated and confers no ownership; outside transient scope
+  nothing is ever a transient artifact; a file that no longer
+  matches its provenance record (replaced, externally modified,
+  symlink-swapped) has void ownership and falls back to D. the
+  residual risk is a bug in provenance checking, which is why it
+  has dedicated gate tests (section 11) rather than a comment.
 - **screenshot fetches from oz's network position.** a granted
   localhost pattern can render local dev services, and any granted
   page's subresources load from wherever they point. the grant's
