@@ -26,7 +26,17 @@ the agent itself created is something it owns (principle 9, section
 5). oz then raised the loophole in his own principle — overwrite a
 system file, call the result your transient artifact, delete it —
 named provenance laundering and closed in principle 9, sections 5/6,
-and section 13. the standing-allowlist call remains open.
+and section 13.
+
+amended again Dec 14, 2026 ~12:23 CST: oz ruled on the last
+screenshot open call, standing allowlist contents — "yeah you can
+have *.casuconsulto.click and localhost dev servers and then if you
+need anything outside of that you can make a request to me and i'll
+approve them on a case by case basis. if necessary." the standing
+preset is exactly that (section 4), no longer a proposal, and
+anything outside it is a case-by-case request to oz materializing
+as a grant naming the specific patterns. no screenshot open calls
+remain.
 
 ## 1. purpose
 
@@ -185,12 +195,38 @@ a grant with a clock on it.
 - `urls`: url patterns, used only by `screenshot` (section 5). a
   screenshot grant must name them; a grant without `urls` exposes no
   screenshot tool. patterns are scheme + host (`*.` suffix wildcard
-  allowed) + optional port and path prefix. a standing allowlist in
-  config (proposed default: `*.casuconsulto.click` and localhost dev
-  servers) exists only as a preset oz can reference at issuance
-  (`--urls standing`); it exposes nothing by itself. any url outside
-  the standing list needs the grant to name it explicitly — oz
-  issuing the grant locally is the approval, same as paths.
+  allowed) + optional port and path prefix. a pattern with no port
+  matches the scheme's default port only; no path prefix means any
+  path.
+  - the standing allowlist (oz ruling, Dec 14, 2026 ~12:23 CST:
+    "you can have *.casuconsulto.click and localhost dev servers")
+    is exactly these patterns, and nothing else:
+    `https://*.casuconsulto.click`, `http://localhost`,
+    `https://localhost`, `http://127.0.0.1`, `https://127.0.0.1`
+    (localhost patterns any port, for dev servers). it exists only
+    as a preset oz can reference at issuance (`--urls standing`);
+    it exposes nothing by itself — a grant must still opt into it,
+    and the grant still expires like any other.
+  - wildcard semantics: `*.casuconsulto.click` is a suffix match —
+    any host ending in `.casuconsulto.click`, one or more labels
+    deep (so preview hosts like `tacitus.preview.casuconsulto.click`
+    are in), https default port. it does not match the apex
+    `casuconsulto.click` itself, and it does not match lookalikes
+    (`evilcasuconsulto.click`, `casuconsulto.click.evil.example`).
+    the apex was not in oz's ruling, so capturing it is a
+    case-by-case request like any other outside target, approved
+    by a grant naming `https://casuconsulto.click` explicitly.
+  - outside the standing preset (oz ruling, same breath: "if you
+    need anything outside of that you can make a request to me and
+    i'll approve them on a case by case basis. if necessary"):
+    tacitus asks oz in chat, case by case, and approval
+    materializes as oz issuing a grant through a local channel
+    (below) naming the specific url patterns explicitly — oz
+    issuing the grant locally is the approval, same as paths. no
+    standing additions by tacitus, no self-expansion of the preset:
+    the preset changes only by oz ruling, recorded as a spec
+    amendment, and every outside target is named in its own
+    expiring grant.
 - `headful`: screenshot only, default false. a grant must opt in
   (`"headful": true` at issuance, locally) before any capture under
   it may run headful; the per-capture request and its stated need
@@ -215,7 +251,10 @@ a grant with a clock on it.
 explicitly not a channel: the MCP endpoint itself. no tool, no
 "request elevation" flow inside the protocol. if tacitus needs write
 access, it asks oz in chat; oz issues the grant through a local
-channel; the tools appear. the asking happens in the open.
+channel; the tools appear. the asking happens in the open. screenshot
+targets outside the standing preset follow exactly this path — a
+case-by-case request in chat, approved (or not) by oz issuing a
+grant naming the patterns; there is no in-protocol way to ask.
 
 ## 5. tools
 
@@ -359,7 +398,9 @@ the browser instance is the whole safety story:
 
 inputs, all capped server-side:
 
-- `url`: must match a `urls` pattern in the live grant. https only,
+- `url`: must match a `urls` pattern in the live grant (standing
+  preset and wildcard semantics in section 4 — note the standing
+  `*.casuconsulto.click` does not cover the apex). https only,
   except http for localhost/127.0.0.1 dev servers. no credentials in
   the url, no `file:`, `chrome:`, `data:`, or other schemes, no ip
   literals except 127.0.0.1. every redirect hop is rechecked against
@@ -561,8 +602,9 @@ be written, mutations refuse (principle 6).
   (section 11). prove: oz
   issues a 10-minute grant (`--verbs C --tools screenshot --urls
   standing --path <captures dir>`), tacitus captures a
-  casuconsulto.click page at mobile viewport and sees the png in the
-  tool result; an off-pattern url refuses; the grant expires and
+  `*.casuconsulto.click` page (e.g. `tacitus.casuconsulto.click`)
+  at mobile viewport and sees the png in the tool result; an
+  off-pattern url refuses; the grant expires and
   the tool vanishes; no browser process or debugging port remains.
 - **phase 3 — tray + polish.** visible grant indicator, one-click
   revoke-all, grant presets ("disk cleanup", "project edit") that
@@ -595,6 +637,17 @@ the gate is the product; tests target it first.
   `urls`; present only when verb, tool, paths, and urls all line up.
 - off-pattern url refuses and audits; redirect off-pattern aborts
   before capture; `file:` and credential-bearing urls refuse.
+- standing preset (`--urls standing`): a subdomain url
+  (`https://tacitus.casuconsulto.click/`, and a two-label preview
+  host) and a localhost dev server (`http://localhost:<port>/`,
+  `http://127.0.0.1:<port>/`) match; the apex
+  `https://casuconsulto.click/` does not match the standing
+  wildcard and refuses unless the grant names it explicitly;
+  lookalike hosts (`evilcasuconsulto.click`,
+  `casuconsulto.click.evil.example`) and any other outside target
+  refuse under a standing-only grant and capture only under a
+  grant naming their patterns explicitly. the preset alone, with
+  no grant opting into it, exposes no screenshot tool.
 - output outside the grant paths refuses; existing output file
   refuses (no overwrite); viewport, full-page height, png size,
   delay, and rate caps all refuse over the limit.
@@ -640,11 +693,9 @@ the gate is the product; tests target it first.
 - phase-0 ssh end state: disable after phase 3 (proposed) or keep
   as permanent break-glass with the tradeoff recorded.
 - tray app in phase 3, or cli-only forever?
-- screenshot standing allowlist contents: `*.casuconsulto.click` +
-  localhost dev servers proposed as the `--urls standing` preset.
-  anything else oz wants pre-approved, or is that already too broad?
 
-resolved Dec 14, 2026 (oz, ~12:22 CST):
+resolved Dec 14, 2026 (oz, ~12:22–12:23 CST) — all screenshot
+calls; none remain open:
 
 - screenshot headless vs headful: headless by default; headful
   permitted per-capture when a capture genuinely needs it, grant
@@ -657,6 +708,13 @@ resolved Dec 14, 2026 (oz, ~12:22 CST):
   checked. deleting anything pre-existing stays D. oz raised the
   provenance-laundering loophole in the same breath; closed in
   sections 5/6/13.
+- screenshot standing allowlist contents (~12:23 CST):
+  `*.casuconsulto.click` + localhost dev servers, exactly, as the
+  `--urls standing` preset (section 4); apex not covered by the
+  wildcard. anything outside the preset is a case-by-case request
+  to oz, approved by a grant naming the specific patterns. "if you
+  need anything outside of that you can make a request to me and
+  i'll approve them on a case by case basis. if necessary."
 
 ## 13. risks, named plainly
 
