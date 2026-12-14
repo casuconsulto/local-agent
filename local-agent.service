@@ -1,0 +1,40 @@
+# local-agent systemd unit (phase 4 linux node; same binary, same policy).
+# install sketch:
+#   sudo install -m 0755 local-agent /usr/local/bin/local-agent
+#   sudo useradd --system --home /var/lib/local-agent local-agent   # or run as oz, see below
+#   sudo install -d -o local-agent -g local-agent -m 0700 /var/lib/local-agent
+#   sudo -u local-agent /usr/local/bin/local-agent token generate \
+#       --config /var/lib/local-agent/config.json --allow-root /home/oz/Downloads ...
+#   sudo cp local-agent.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now local-agent
+#   tailscale serve --bg http://127.0.0.1:47832
+#
+# account choice mirrors the windows open question: a dedicated user is
+# real containment but needs read access granted to each allow root
+# (setfacl -m u:local-agent:rX <root>); User=oz is simple and broader.
+# edit User= and the config path to match your choice before enabling.
+
+[Unit]
+Description=local-agent gated harness (read-only by default)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=local-agent
+Group=local-agent
+ExecStart=/usr/local/bin/local-agent serve --config /var/lib/local-agent/config.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/local-agent
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

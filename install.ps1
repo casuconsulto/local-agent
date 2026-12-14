@@ -1,0 +1,149 @@
+# local-agent phase 1 installer (windows). pure ascii on purpose:
+# powershell 5.1 reads bom-less scripts as ansi and chokes on utf-8 dashes.
+#
+# what it does, idempotently:
+#   - creates %ProgramData%\local-agent (config, audit, trash)
+#   - copies local-agent.exe there
+#   - generates the bearer token on first install (shown once; only its
+#     sha256 hash is stored in config.json)
+#   - locks the config acl to SYSTEM, Administrators, and the service
+#   - registers the "local-agent" windows service running as the virtual
+#     service account NT SERVICE\local-agent, grants it read on the allow
+#     roots, starts it, and health-checks it on loopback
+#   - prints the tailscale serve command and vault registration details
+#
+# it does NOT expose anything to the network. the agent binds 127.0.0.1
+# only; tailscale serve is a separate, manual step printed at the end.
+#
+# run from an elevated powershell:
+#   powershell -ExecutionPolicy Bypass -File .\install.ps1
+#
+# re-running upgrades the exe in place and preserves config, token, audit.
+
+param(
+    [string]$ExePath = (Join-Path $PSScriptRoot "local-agent.exe"),
+    [string]$InstallDir = (Join-Path $env:ProgramData "local-agent"),
+    [int]$Port = 47832,
+    [string[]]$AllowRoot = @(),
+    [switch]$RotateToken,
+    [switch]$SkipStart
+)
+
+$ErrorActionPreference = "Stop"
+$ServiceName = "local-agent"
+$ServiceAccount = "NT SERVICE\local-agent"
+$DestExe = Join-Path $InstallDir "local-agent.exe"
+$ConfigPath = Join-Path $InstallDir "config.json"
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "run this from an elevated powershell (right-click, run as administrator)"
+}
+if (-not (Test-Path $ExePath)) {
+    throw "exe not found: $ExePath (build it or pass -ExePath)"
+}
+
+if ($AllowRoot.Count -eq 0) {
+    foreach ($name in @("Downloads", "Documents", "Desktop")) {
+        $candidate = Join-Path $env:USERPROFILE $name
+        if (Test-Path $candidate) { $AllowRoot += $candidate }
+    }
+}
+Write-Host "install dir : $InstallDir"
+Write-Host "allow roots : $($AllowRoot -join ', ')"
+Write-Host "port        : $Port (loopback only)"
+
+# stop an existing service before replacing the exe
+$svc = Get-Service $ServiceName -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne "Stopped") {
+    Write-Host "stopping existing service..."
+    Stop-Service $ServiceName -Force
+    $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+}
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "trash") | Out-Null
+if ((Resolve-Path $ExePath).Path -ne $DestExe) {
+    Copy-Item $ExePath $DestExe -Force
+}
+
+# token: generate on first install, rotate only when asked, else preserve.
+# the token is printed by the exe exactly once; config stores only its hash.
+if (-not (Test-Path $ConfigPath)) {
+    Write-Host ""
+    Write-Host "=== first install: generating token ==="
+    $genArgs = @("token", "generate", "--config", $ConfigPath, "--port", $Port)
+    foreach ($root in $AllowRoot) { $genArgs += @("--allow-root", $root) }
+    & $DestExe @genArgs
+    if ($LASTEXITCODE -ne 0) { throw "token generate failed" }
+    Write-Host "=== copy the token above into the vault registration; it is not stored anywhere ==="
+    Write-Host ""
+} elseif ($RotateToken) {
+    Write-Host ""
+    Write-Host "=== rotating token (old token dies on service restart) ==="
+    & $DestExe token rotate --config $ConfigPath
+    if ($LASTEXITCODE -ne 0) { throw "token rotate failed" }
+    Write-Host ""
+} else {
+    Write-Host "existing config preserved (use -RotateToken to replace the token)"
+}
+
+# acls: config dir readable/writable by the service (audit), config file
+# read-only for the service, everything else SYSTEM + Administrators only.
+& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
+& icacls $ConfigPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:R" | Out-Null
+
+# the virtual service account needs read on the allow roots to inspect them.
+# inheritance flags only, no recursive rewrite of existing file acls.
+foreach ($root in $AllowRoot) {
+    & icacls $root /grant "$ServiceAccount`:(OI)(CI)R" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "could not grant service read on $root; reads there will refuse until fixed"
+    }
+}
+Write-Host "note: diagnose disk_suspects locations outside the allow roots may"
+Write-Host "under-report sizes until the service account can read them. that is"
+Write-Host "the dedicated-account containment working as designed; grant narrowly."
+
+# register or update the service
+$binPath = '"' + $DestExe + '" serve --config "' + $ConfigPath + '"'
+if (-not $svc) {
+    & sc.exe create $ServiceName "binPath= $binPath" "start= auto" "obj= $ServiceAccount" "DisplayName= local-agent (gated harness)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
+} else {
+    & sc.exe config $ServiceName "binPath= $binPath" "start= auto" "obj= $ServiceAccount" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
+}
+& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under local grants (phase 1: R only)" | Out-Null
+& sc.exe failure $ServiceName "reset= 86400" "actions= restart/5000/restart/15000/restart/60000" | Out-Null
+
+if (-not $SkipStart) {
+    Start-Service $ServiceName
+    $healthy = $false
+    foreach ($i in 1..20) {
+        try {
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2
+            if ($health.status -eq "ok") { $healthy = $true; break }
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($healthy) {
+        Write-Host "service up: mode $($health.mode), version $($health.version), node $($health.node)"
+    } else {
+        Write-Warning "service started but healthz did not answer; check: Get-Service $ServiceName; $InstallDir\audit.jsonl"
+    }
+}
+
+Write-Host ""
+Write-Host "=== next steps (manual, in this order) ==="
+Write-Host "1. expose tailnet-only https (never funnel; funnel is public):"
+Write-Host "     tailscale serve --bg http://127.0.0.1:$Port"
+Write-Host "2. give tacitus the token from first install for vault registration:"
+Write-Host "     provider: local-agent   host: <node>.<tailnet>.ts.net"
+Write-Host "     endpoint: https://<node>.<tailnet>.ts.net/mcp   auth: bearer, Authorization header"
+Write-Host "3. verify the audit chain any time:"
+Write-Host "     $DestExe audit verify --config $ConfigPath"
+Write-Host "kill switch: Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
+Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"
+Write-Host "           audit log and trash stay in $InstallDir unless you purge them yourself."
