@@ -36,7 +36,10 @@ approve them on a case by case basis. if necessary." the standing
 preset is exactly that (section 4), no longer a proposal, and
 anything outside it is a case-by-case request to oz materializing
 as a grant naming the specific patterns. no screenshot open calls
-remain.
+remain. amended once more ~12:26 CST: oz added the apex —
+"yeah include the apex too because i don't see any reason why you
+shouldn't be able to do that" — so the preset also carries
+`https://casuconsulto.click` explicitly (section 4).
 
 ## 1. purpose
 
@@ -199,10 +202,13 @@ a grant with a clock on it.
   matches the scheme's default port only; no path prefix means any
   path.
   - the standing allowlist (oz ruling, Dec 14, 2026 ~12:23 CST:
-    "you can have *.casuconsulto.click and localhost dev servers")
+    "you can have *.casuconsulto.click and localhost dev servers";
+    apex added ~12:26 CST: "yeah include the apex too because i
+    don't see any reason why you shouldn't be able to do that")
     is exactly these patterns, and nothing else:
-    `https://*.casuconsulto.click`, `http://localhost`,
-    `https://localhost`, `http://127.0.0.1`, `https://127.0.0.1`
+    `https://casuconsulto.click`, `https://*.casuconsulto.click`,
+    `http://localhost`, `https://localhost`, `http://127.0.0.1`,
+    `https://127.0.0.1`
     (localhost patterns any port, for dev servers). it exists only
     as a preset oz can reference at issuance (`--urls standing`);
     it exposes nothing by itself — a grant must still opt into it,
@@ -210,12 +216,12 @@ a grant with a clock on it.
   - wildcard semantics: `*.casuconsulto.click` is a suffix match —
     any host ending in `.casuconsulto.click`, one or more labels
     deep (so preview hosts like `tacitus.preview.casuconsulto.click`
-    are in), https default port. it does not match the apex
-    `casuconsulto.click` itself, and it does not match lookalikes
-    (`evilcasuconsulto.click`, `casuconsulto.click.evil.example`).
-    the apex was not in oz's ruling, so capturing it is a
-    case-by-case request like any other outside target, approved
-    by a grant naming `https://casuconsulto.click` explicitly.
+    are in), https default port. the wildcard alone does not match
+    the apex `casuconsulto.click` itself — the apex is in the
+    preset as its own explicit pattern (oz ruling ~12:26 CST,
+    above), https default port, any path. neither pattern matches
+    lookalikes (`evilcasuconsulto.click`,
+    `casuconsulto.click.evil.example`).
   - outside the standing preset (oz ruling, same breath: "if you
     need anything outside of that you can make a request to me and
     i'll approve them on a case by case basis. if necessary"):
@@ -399,8 +405,9 @@ the browser instance is the whole safety story:
 inputs, all capped server-side:
 
 - `url`: must match a `urls` pattern in the live grant (standing
-  preset and wildcard semantics in section 4 — note the standing
-  `*.casuconsulto.click` does not cover the apex). https only,
+  preset and wildcard semantics in section 4 — the preset carries
+  the apex `https://casuconsulto.click` explicitly alongside the
+  wildcard). https only,
   except http for localhost/127.0.0.1 dev servers. no credentials in
   the url, no `file:`, `chrome:`, `data:`, or other schemes, no ip
   literals except 127.0.0.1. every redirect hop is rechecked against
@@ -637,12 +644,11 @@ the gate is the product; tests target it first.
   `urls`; present only when verb, tool, paths, and urls all line up.
 - off-pattern url refuses and audits; redirect off-pattern aborts
   before capture; `file:` and credential-bearing urls refuse.
-- standing preset (`--urls standing`): a subdomain url
+- standing preset (`--urls standing`): the apex
+  (`https://casuconsulto.click/`), a subdomain url
   (`https://tacitus.casuconsulto.click/`, and a two-label preview
-  host) and a localhost dev server (`http://localhost:<port>/`,
-  `http://127.0.0.1:<port>/`) match; the apex
-  `https://casuconsulto.click/` does not match the standing
-  wildcard and refuses unless the grant names it explicitly;
+  host), and a localhost dev server (`http://localhost:<port>/`,
+  `http://127.0.0.1:<port>/`) all match under a standing grant;
   lookalike hosts (`evilcasuconsulto.click`,
   `casuconsulto.click.evil.example`) and any other outside target
   refuse under a standing-only grant and capture only under a
@@ -694,7 +700,7 @@ the gate is the product; tests target it first.
   as permanent break-glass with the tradeoff recorded.
 - tray app in phase 3, or cli-only forever?
 
-resolved Dec 14, 2026 (oz, ~12:22–12:23 CST) — all screenshot
+resolved Dec 14, 2026 (oz, ~12:22–12:26 CST) — all screenshot
 calls; none remain open:
 
 - screenshot headless vs headful: headless by default; headful
@@ -708,13 +714,15 @@ calls; none remain open:
   checked. deleting anything pre-existing stays D. oz raised the
   provenance-laundering loophole in the same breath; closed in
   sections 5/6/13.
-- screenshot standing allowlist contents (~12:23 CST):
-  `*.casuconsulto.click` + localhost dev servers, exactly, as the
-  `--urls standing` preset (section 4); apex not covered by the
-  wildcard. anything outside the preset is a case-by-case request
-  to oz, approved by a grant naming the specific patterns. "if you
-  need anything outside of that you can make a request to me and
-  i'll approve them on a case by case basis. if necessary."
+- screenshot standing allowlist contents (~12:23 CST, apex added
+  ~12:26 CST): apex `casuconsulto.click` + `*.casuconsulto.click`
+  + localhost dev servers, exactly, as the `--urls standing`
+  preset (section 4). "yeah include the apex too because i don't
+  see any reason why you shouldn't be able to do that." anything
+  outside the preset is a case-by-case request to oz, approved by
+  a grant naming the specific patterns. "if you need anything
+  outside of that you can make a request to me and i'll approve
+  them on a case by case basis. if necessary."
 
 ## 13. risks, named plainly
 
