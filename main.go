@@ -74,6 +74,11 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	for _, root := range policy.allowRoots {
+		if within(cfg.configDir, root) {
+			fmt.Fprintf(os.Stderr, "warning: allow root %s is inside the config dir %s; the denylist will refuse everything under it. move the config or the root.\n", root, cfg.configDir)
+		}
+	}
 	audit, err := openAuditLog(cfg.AuditPath)
 	if err != nil {
 		return fmt.Errorf("audit log: %w (fail closed: not serving)", err)

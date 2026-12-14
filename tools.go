@@ -521,6 +521,7 @@ func (a *agent) diagDiskSuspects(ctx context.Context) (any, error) {
 		Refused string `json:"refused,omitempty"`
 	}
 	var out []suspect
+	budget := 600_000 // shared across the catalog, so one huge cache cannot starve the rest
 	for _, s := range osDiskSuspects() {
 		entry := suspect{Label: s.Label, Path: s.Path, Exists: pathExists(s.Path)}
 		if entry.Exists {
@@ -529,7 +530,11 @@ func (a *agent) diagDiskSuspects(ctx context.Context) (any, error) {
 				entry.Refused = err.Error()
 			} else {
 				entry.Path = canon
-				entry.Size, entry.Files, entry.Partial = subtreeSize(ctx, canon, 300_000)
+				entry.Size, entry.Files, entry.Partial = subtreeSize(ctx, canon, budget)
+				budget -= entry.Files + 1
+				if budget < 0 {
+					budget = 0
+				}
 			}
 		}
 		out = append(out, entry)
