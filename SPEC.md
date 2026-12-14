@@ -7,6 +7,17 @@ bootstrap / break-glass only.
 
 working name `local-agent` until oz renames it.
 
+amended Dec 14, 2026 ~12:12 CST: gated `screenshot` tool specced
+(section 5). oz proposed leaving a browser session open on the Lenovo
+so tacitus could drive it via CDP and take mobile screenshots at will
+while the laptop is up; tacitus pushed back (CDP has no auth — a
+reachable debugging port on a logged-in browser is a master key, not
+a camera; ambient control contradicts the gated design above), oz
+approved the gated-tool alternative instead: "your idea is fine by
+me." the ambient-CDP design is declined, recorded in sections 5 and
+13 so it does not get re-proposed as a shortcut. spec only; no
+screenshot code exists yet, and it is not phase 1 work.
+
 ## 1. purpose
 
 let tacitus run commands and inspect files on oz's local machine (first
@@ -130,6 +141,7 @@ a grant with a clock on it.
   "verbs": ["U", "D"],
   "paths": ["C:\\Users\\oz\\Downloads"],
   "tools": ["file_delete", "exec"],
+  "urls": ["https://*.casuconsulto.click"],
   "issued_by": "oz-local-cli",
   "issued_at": "2026-12-14T11:30:00-06:00",
   "expires_at": "2026-12-14T12:00:00-06:00",
@@ -143,6 +155,15 @@ a grant with a clock on it.
 - `paths`: absolute path scopes. a write outside every granted path
   refuses, even with the right verb.
 - `tools`: optional narrowing to named tools within the verbs.
+- `urls`: url patterns, used only by `screenshot` (section 5). a
+  screenshot grant must name them; a grant without `urls` exposes no
+  screenshot tool. patterns are scheme + host (`*.` suffix wildcard
+  allowed) + optional port and path prefix. a standing allowlist in
+  config (proposed default: `*.casuconsulto.click` and localhost dev
+  servers) exists only as a preset oz can reference at issuance
+  (`--urls standing`); it exposes nothing by itself. any url outside
+  the standing list needs the grant to name it explicitly — oz
+  issuing the grant locally is the approval, same as paths.
 - `reason`: required, human-readable, lands in the audit log.
 
 ### issuance channels, in trust order
@@ -231,6 +252,94 @@ can do all three. so:
 - every exec lands in the audit log with full argv. no exceptions,
   including refused ones.
 
+### screenshot — gated, not R (amended Dec 14, 2026)
+
+capture a rendered page as a png, primarily so tacitus can verify
+mobile layout on oz's own machine and browser engine instead of
+asking oz to eyeball every deploy. classification, honestly: the
+*output* is a read, but the mechanism is not a pure read. it launches
+a browser process (exec-adjacent), writes a png (C), and fetches an
+arbitrary url from oz's machine and network position — a capability
+no R tool has, including reach into localhost and lan services the
+file tools cannot touch. R tools are bounded reads of local state
+with fixed argv (principle 1); this is not that. so `screenshot` is
+gated like C_UD (principle 2): absent from `tools/list` until a grant
+covers **the C verb, the `screenshot` tool named in the grant, a
+`paths` scope covering the output directory, and `urls` patterns
+covering the target**. it does not require U+D the way `exec` does,
+because the argv is fixed by the agent — caller supplies no flags,
+no script, no eval — so the blast radius is bounded in a way a shell
+is not. each capture carries `confirm=true` and a `reason`, like any
+mutation (principle 5); it writes a file, so it is one.
+
+the browser instance is the whole safety story:
+
+- **dedicated throwaway profile, never oz's.** a fresh temporary
+  `--user-data-dir` under the agent state directory per capture,
+  deleted after. no logins, no cookies, no history, nothing to steal
+  and nothing carried between captures. explicitly forbidden:
+  attaching to oz's real browser profile or session, however
+  convenient. that was the declined ambient-CDP design — CDP has no
+  authentication, so a reachable debugging port on a logged-in
+  browser hands over cookies and script execution in every tab.
+  modern Chrome requiring a non-default `--user-data-dir` for
+  `--remote-debugging-port` is that same lesson, enforced upstream.
+- **headless by default** (`--headless=new`), which also fits the
+  service account having no interactive desktop session. headful-
+  offscreen is an open oz call (section 12), not the default.
+- **launched per capture, torn down after.** no pooled browser, no
+  lingering debugging port. CDP binds `127.0.0.1` only
+  (`--remote-debugging-address=127.0.0.1`) on an ephemeral port
+  (`--remote-debugging-port=0`, actual port read from the profile's
+  `DevToolsActivePort` file), is never routed through serve, and
+  dies with the capture — process tree included, timeout included.
+  if per-capture cold start ever proves annoying, pooling needs its
+  own spec amendment with idle teardown; it is not a config flag.
+- browser binary from a fixed config catalog (Chrome, then Edge as
+  fallback), flags fixed by the agent: extensions disabled,
+  downloads disabled, popups and new windows refused, permission
+  prompts (camera, mic, geolocation, notifications) denied by
+  default. the agent never downloads or installs a browser.
+
+inputs, all capped server-side:
+
+- `url`: must match a `urls` pattern in the live grant. https only,
+  except http for localhost/127.0.0.1 dev servers. no credentials in
+  the url, no `file:`, `chrome:`, `data:`, or other schemes, no ip
+  literals except 127.0.0.1. every redirect hop is rechecked against
+  the grant patterns; a redirect off-pattern aborts the capture,
+  audits, and returns the refusal — it does not follow and flag
+  after the fact. subresource loads (css, js, images, fonts from
+  cdns) are allowed, since pages do not render without them; the
+  restriction is on navigation, and that asymmetry is named here
+  rather than hidden.
+- `viewport`: presets `mobile` (390x844, dpr 2) and `desktop`
+  (1440x900, dpr 1), or custom width/height within caps
+  (width 320–2560, height 320–2560). `full_page` captures the whole
+  scroll height, capped at 20000px; over the cap refuses rather
+  than silently truncating.
+- wait: page load plus network-idle (500ms quiet), optional fixed
+  `delay_ms` capped at 10000. no wait-for-selector in v1 — that is
+  dom access creeping in. hard timeout default 30s, max 60s; on
+  timeout the browser process tree is killed and the refusal audits.
+- output: png under the grant's `paths` scope and the allow roots
+  (section 6), default a captures directory inside an allow root.
+  caller may name the file; the agent never overwrites (C semantics
+  — existing path refuses), generating a timestamped name when none
+  is given. png capped at 10mb; over the cap refuses with metadata.
+- rate: one capture at a time, max 10 per minute. this is a
+  verification tool, not a rendering farm.
+
+outputs: output path, pixel dimensions, byte size, sha256, final url
+after redirects, http status, timestamp — plus the png itself as an
+mcp image content block over the existing transport when it is
+4mb or under, so tacitus actually sees the screenshot without a new
+channel. over 4mb, path and metadata only (`file_read` stays
+text-only; the file is on oz's disk for oz). no script injection or
+eval tool, no cookie or session access, no dom readout — if a future
+need wants those, it is a new tool with its own classification
+argument, not a screenshot flag.
+
 ## 6. path policy
 
 - **allow roots** in config: the only trees any tool may touch, read
@@ -248,6 +357,11 @@ can do all three. so:
   allowed tree pointing outside it does not smuggle access.
 - case-insensitive comparison on windows; trailing-slash and
   separator normalization in one place, unit-tested.
+- screenshot specifics: the temporary browser profile lives under
+  the agent state directory, which is already denylisted for the
+  file tools — captures can never read their own profile back, and
+  neither can anything else. capture output is an ordinary write:
+  allow roots, grant `paths`, and canonicalization all apply.
 
 ## 7. auth and transport
 
@@ -269,6 +383,10 @@ every entry: timestamp, caller identity (token id), tool, verb,
 arguments summary (paths and sizes; file contents never), grant id
 if any, confirm/reason for mutations, result or refusal reason,
 duration. grant issuance, expiry, and revocation are entries too.
+screenshot captures are entries in the same shape: actor, grant id,
+requested and final url, viewport, output path, byte size, result
+or refusal reason. a refused off-pattern redirect audits with the
+url it refused to follow.
 `local-agent audit verify` checks the chain. if the audit log cannot
 be written, mutations refuse (principle 6).
 
@@ -290,6 +408,11 @@ be written, mutations refuse (principle 6).
 - arch/linux node later: same binary, systemd unit, same policy
   engine. the Lenovo's Arch side is a separate tailnet node and
   would be a separate agent instance with its own token and grants.
+- screenshot prerequisites (phase 2.5): the installer records the
+  browser binary path in config if Chrome or Edge is present; if
+  neither is, the tool stays unexposed even under grant and `health`
+  says why. no browser is downloaded or installed by the agent, and
+  oz's own browser profile is never read, copied, or attached to.
 
 ## 10. phases
 
@@ -313,6 +436,18 @@ be written, mutations refuse (principle 6).
   tools/list has no writes; oz issues a 5-minute D grant scoped to a
   scratch dir; delete works there and refuses outside it; grant
   expires; tools vanish; audit shows the whole arc.
+- **phase 2.5 — gated screenshot.** depends on phase 2's grant state
+  and dynamic tools/list being proven by the live drill; explicitly
+  not phase 1 (it is not an R tool and phase 1 compiles in no write
+  surface at all) and not in the first phase-2 cut, because the gate
+  earns trust before a browser process is launched through it.
+  build: fixed-argv headless capture per section 5, url-pattern
+  grant scope, audit entries, gate tests (section 11). prove: oz
+  issues a 10-minute grant (`--verbs C --tools screenshot --urls
+  standing --path <captures dir>`), tacitus captures a
+  casuconsulto.click page at mobile viewport and sees the png in the
+  tool result; an off-pattern url refuses; the grant expires and
+  the tool vanishes; no browser process or debugging port remains.
 - **phase 3 — tray + polish.** visible grant indicator, one-click
   revoke-all, grant presets ("disk cleanup", "project edit") that
   prefill verbs/paths/ttl for oz to approve locally. then disable
@@ -339,6 +474,22 @@ the gate is the product; tests target it first.
 - unauthenticated and wrong-token requests 401; admin channel
   unreachable through serve.
 - restart during a live grant returns to R.
+- screenshot (phase 2.5): absent from tools/list in R, under a C
+  grant that does not name it, and under a named grant with no
+  `urls`; present only when verb, tool, paths, and urls all line up.
+- off-pattern url refuses and audits; redirect off-pattern aborts
+  before capture; `file:` and credential-bearing urls refuse.
+- output outside the grant paths refuses; existing output file
+  refuses (no overwrite); viewport, full-page height, png size,
+  delay, and rate caps all refuse over the limit.
+- capture without confirm or reason refuses.
+- profile isolation: a page that sets a cookie in one capture is
+  unauthenticated in the next; the temporary profile directory is
+  gone after capture, success or failure.
+- the CDP port binds 127.0.0.1 only, is unreachable through serve,
+  and no browser process survives the capture or its timeout.
+- downloads attempted by the page produce no file; popup windows
+  do not navigate the capture off-pattern.
 
 ## 12. open oz calls
 
@@ -357,6 +508,16 @@ the gate is the product; tests target it first.
 - phase-0 ssh end state: disable after phase 3 (proposed) or keep
   as permanent break-glass with the tradeoff recorded.
 - tray app in phase 3, or cli-only forever?
+- screenshot standing allowlist contents: `*.casuconsulto.click` +
+  localhost dev servers proposed as the `--urls standing` preset.
+  anything else oz wants pre-approved, or is that already too broad?
+- screenshot headless (proposed default) vs headful-offscreen: some
+  pages render differently headless, and a visible window is its own
+  transparency — but the service account has no desktop session, so
+  headful means running captures in oz's session, a real tradeoff.
+- capture retention: pngs accumulate in the captures directory and
+  the agent never auto-deletes (that would be D). keep forever and
+  oz cleans up, or a retention rule oz sets in config?
 
 ## 13. risks, named plainly
 
@@ -376,3 +537,24 @@ the gate is the product; tests target it first.
 - **windows path semantics are a swamp** (junctions, short names,
   case, reserved names). canonicalization gets its own test suite
   before any write tool ships.
+- **CDP is a master key, which is why the ambient design was
+  declined.** the devtools protocol has no authentication: anything
+  that can reach a browser's debugging port gets cookies, page
+  contents, and script execution in every tab. leaving oz's real
+  browser reachable that way — even tailnet-only, even "only while
+  the laptop is up" — would hand tacitus (and anything that
+  compromises tacitus's side) more power than every grant in this
+  spec combined, permanently, with no expiry and no audit. the
+  dedicated throwaway profile, loopback-only ephemeral port, and
+  per-capture teardown in section 5 exist because of this risk; if
+  a future change relaxes any of them, it reopens the declined
+  design and needs oz's explicit ruling with this paragraph read
+  back to him.
+- **screenshot fetches from oz's network position.** a granted
+  localhost pattern can render local dev services, and any granted
+  page's subresources load from wherever they point. the grant's
+  `urls` scope, redirect rechecking, and audit entries are the
+  mitigations. relatedly, a captured page is untrusted content
+  tacitus will look at — text in a screenshot can carry the same
+  prompt-injection payload as text in a file, with the same
+  structural defense: it cannot issue itself a grant.
