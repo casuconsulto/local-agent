@@ -88,6 +88,25 @@ if (-not (Test-Path $ConfigPath)) {
     Write-Host "existing config preserved (use -RotateToken to replace the token)"
 }
 
+# register or update the service FIRST: the virtual account
+# NT SERVICE\local-agent has no sid to map until the service exists, so
+# every icacls grant below fails with "no mapping between account names
+# and security IDs" if it runs before registration (first install on
+# oz's Lenovo, dec 15 2026). sc.exe options go as separate option/value
+# args; combined "obj= NT SERVICE\..." strings break on the space in the
+# account name (same incident). both shapes proven against a dummy
+# service on the Lenovo before this fix landed.
+$binPath = '"' + $DestExe + '" serve --config "' + $ConfigPath + '"'
+if (-not $svc) {
+    & sc.exe create $ServiceName binPath= $binPath start= auto obj= $ServiceAccount DisplayName= "local-agent (gated harness)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
+} else {
+    & sc.exe config $ServiceName binPath= $binPath start= auto obj= $ServiceAccount | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
+}
+& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under local grants (phase 1: R only)" | Out-Null
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
+
 # acls: config dir readable/writable by the service (audit), config file
 # read-only for the service, everything else SYSTEM + Administrators only.
 & icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
@@ -104,18 +123,6 @@ foreach ($root in $AllowRoot) {
 Write-Host "note: diagnose disk_suspects locations outside the allow roots may"
 Write-Host "under-report sizes until the service account can read them. that is"
 Write-Host "the dedicated-account containment working as designed; grant narrowly."
-
-# register or update the service
-$binPath = '"' + $DestExe + '" serve --config "' + $ConfigPath + '"'
-if (-not $svc) {
-    & sc.exe create $ServiceName "binPath= $binPath" "start= auto" "obj= $ServiceAccount" "DisplayName= local-agent (gated harness)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
-} else {
-    & sc.exe config $ServiceName "binPath= $binPath" "start= auto" "obj= $ServiceAccount" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
-}
-& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under local grants (phase 1: R only)" | Out-Null
-& sc.exe failure $ServiceName "reset= 86400" "actions= restart/5000/restart/15000/restart/60000" | Out-Null
 
 if (-not $SkipStart) {
     Start-Service $ServiceName
