@@ -8,9 +8,9 @@ reads proxy address + auth from HTTPS_PROXY env; prints nothing.
 """
 import base64
 import os
-import select
 import socket
 import sys
+import threading
 from urllib.parse import urlparse
 
 
@@ -34,26 +34,35 @@ def main() -> int:
     leftover = resp.split(b"\r\n\r\n", 1)[1]
     if leftover:
         os.write(1, leftover)
-    s.setblocking(False)
-    stdin = sys.stdin.buffer.raw
-    stdin_fd = stdin.fileno()
-    os.set_blocking(stdin_fd, False)
-    while True:
-        r, _, _ = select.select([s, stdin_fd], [], [], 60)
-        if not r:
-            continue
-        for fd in r:
-            if fd is s:
-                data = s.recv(65536)
+    # relay with two blocking threads. the old select loop set the socket
+    # nonblocking and then called sendall on it, which dies with
+    # BlockingIOError under bulk transfer (scp of the install zip,
+    # dec 15 2026) while interactive ssh never filled the send buffer.
+    s.settimeout(None)
+
+    def stdin_to_socket() -> None:
+        try:
+            while True:
+                data = os.read(0, 65536)
                 if not data:
-                    return 0
-                os.write(1, data)
-            else:
-                data = os.read(stdin_fd, 65536)
-                if not data:
-                    s.shutdown(socket.SHUT_WR)
-                    continue
+                    break
                 s.sendall(data)
+        except OSError:
+            pass
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=stdin_to_socket, daemon=True).start()
+    try:
+        while True:
+            data = s.recv(65536)
+            if not data:
+                return 0
+            os.write(1, data)
+    except OSError:
+        return 1
 
 
 if __name__ == "__main__":
