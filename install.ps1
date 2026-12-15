@@ -1,4 +1,4 @@
-# local-agent phase 1 installer (windows). pure ascii on purpose:
+# local-agent installer (windows), phase 2a. pure ascii on purpose:
 # powershell 5.1 reads bom-less scripts as ansi and chokes on utf-8 dashes.
 #
 # what it does, idempotently:
@@ -8,8 +8,12 @@
 #     sha256 hash is stored in config.json)
 #   - locks the config acl to SYSTEM, Administrators, and the service
 #   - registers the "local-agent" windows service running as the virtual
-#     service account NT SERVICE\local-agent, grants it read on the allow
-#     roots, starts it, and health-checks it on loopback
+#     service account NT SERVICE\local-agent, grants it modify on the
+#     allow roots (phase 2a write tools act inside granted scopes there;
+#     the grant gate is agent policy, the acl is the outer wall), starts
+#     it, and health-checks it on loopback
+#   - records profile_root in config (oz's profile, not the service
+#     account's) so diagnose suspects resolve against the right tree
 #   - prints the tailscale serve command and vault registration details
 #
 # it does NOT expose anything to the network. the agent binds 127.0.0.1
@@ -19,6 +23,10 @@
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
 # re-running upgrades the exe in place and preserves config, token, audit.
+# upgrade from phase 1: stop service, replace exe, record profile_root,
+# widen allow-root acls from read to modify, restart. token is NOT rotated
+# unless -RotateToken; live grants do not survive the restart (by design,
+# grants are memory-only and restart returns to R).
 
 param(
     [string]$ExePath = (Join-Path $PSScriptRoot "local-agent.exe"),
@@ -43,6 +51,16 @@ if (-not (Test-Path $ExePath)) {
     throw "exe not found: $ExePath (build it or pass -ExePath)"
 }
 
+$ExistingConfig = Test-Path $ConfigPath
+if ($AllowRoot.Count -eq 0 -and $ExistingConfig) {
+    # upgrade: acl the roots the config actually names, not the defaults
+    try {
+        $cfgJson = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+        if ($cfgJson.allow_roots) { $AllowRoot = @($cfgJson.allow_roots) }
+    } catch {
+        Write-Warning "could not parse existing config for allow roots; falling back to defaults"
+    }
+}
 if ($AllowRoot.Count -eq 0) {
     foreach ($name in @("Downloads", "Documents", "Desktop")) {
         $candidate = Join-Path $env:USERPROFILE $name
@@ -72,7 +90,7 @@ if ((Resolve-Path $ExePath).Path -ne $DestExe) {
 if (-not (Test-Path $ConfigPath)) {
     Write-Host ""
     Write-Host "=== first install: generating token ==="
-    $genArgs = @("token", "generate", "--config", $ConfigPath, "--port", $Port)
+    $genArgs = @("token", "generate", "--config", $ConfigPath, "--port", $Port, "--profile-root", $env:USERPROFILE)
     foreach ($root in $AllowRoot) { $genArgs += @("--allow-root", $root) }
     & $DestExe @genArgs
     if ($LASTEXITCODE -ne 0) { throw "token generate failed" }
@@ -86,6 +104,10 @@ if (-not (Test-Path $ConfigPath)) {
     Write-Host ""
 } else {
     Write-Host "existing config preserved (use -RotateToken to replace the token)"
+    # upgrade: record profile_root if the config predates it (phase 1
+    # configs do). token, allow roots, and audit settings are untouched.
+    & $DestExe config ensure --config $ConfigPath --profile-root $env:USERPROFILE
+    if ($LASTEXITCODE -ne 0) { throw "config ensure failed" }
 }
 
 # register or update the service FIRST: the virtual account
@@ -104,7 +126,7 @@ if (-not $svc) {
     & sc.exe config $ServiceName binPath= $binPath start= auto obj= $ServiceAccount | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
 }
-& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under local grants (phase 1: R only)" | Out-Null
+& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under narrow expiring local grants (phase 2a)" | Out-Null
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
 
 # acls: config dir readable/writable by the service (audit), config file
@@ -112,17 +134,22 @@ if (-not $svc) {
 & icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
 & icacls $ConfigPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:R" | Out-Null
 
-# the virtual service account needs read on the allow roots to inspect them.
+# the virtual service account needs modify on the allow roots: phase 2a
+# write tools create/update/delete inside granted scopes there. this is
+# the outer wall; the grant gate (verbs, paths, expiry, confirm, audit)
+# is what keeps the agent itself from writing without oz issuing a grant.
 # inheritance flags only, no recursive rewrite of existing file acls.
 foreach ($root in $AllowRoot) {
-    & icacls $root /grant "$ServiceAccount`:(OI)(CI)R" | Out-Null
+    & icacls $root /grant "$ServiceAccount`:(OI)(CI)M" | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "could not grant service read on $root; reads there will refuse until fixed"
+        Write-Warning "could not grant service modify on $root; writes there will refuse until fixed"
     }
 }
 Write-Host "note: diagnose disk_suspects locations outside the allow roots may"
 Write-Host "under-report sizes until the service account can read them. that is"
 Write-Host "the dedicated-account containment working as designed; grant narrowly."
+Write-Host "profile-relative suspects now resolve against profile_root in config"
+Write-Host "(your profile), not the service account profile."
 
 if (-not $SkipStart) {
     Start-Service $ServiceName
@@ -151,6 +178,12 @@ Write-Host "     provider: local-agent   host: <node>.<tailnet>.ts.net"
 Write-Host "     endpoint: https://<node>.<tailnet>.ts.net/mcp   auth: bearer, Authorization header"
 Write-Host "3. verify the audit chain any time:"
 Write-Host "     $DestExe audit verify --config $ConfigPath"
-Write-Host "kill switch: Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
+Write-Host "4. issue a grant when tacitus needs writes (elevated powershell;"
+Write-Host "   the admin token file is administrators-only by acl):"
+Write-Host "     $DestExe grant --verbs D --path <scratch-dir> --ttl 5m --reason 'drill'"
+Write-Host "     $DestExe grants"
+Write-Host "     $DestExe revoke-all"
+Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
+Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
 Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"
 Write-Host "           audit log and trash stay in $InstallDir unless you purge them yourself."

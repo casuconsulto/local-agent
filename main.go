@@ -178,7 +178,8 @@ func cmdToken(args []string) error {
 		cfg = &config{}
 		abs, _ := filepath.Abs(*configPath)
 		cfg.configPath, cfg.configDir = abs, filepath.Dir(abs)
-		cfg.applyDefaults()
+		// explicit fields first: applyDefaults derives admin_port from
+		// port, so defaults must run after --port lands
 		if *port != 0 {
 			cfg.Port = *port
 		}
@@ -193,6 +194,7 @@ func cmdToken(args []string) error {
 		} else {
 			cfg.AllowRoots = defaultAllowRoots(cfg.ProfileRoot)
 		}
+		cfg.applyDefaults()
 	} else if mode == "generate" && cfg.TokenHash != "" {
 		return errors.New("a token already exists; use 'token rotate' to replace it")
 	}
