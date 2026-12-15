@@ -16,18 +16,32 @@ import (
 // config is the on-disk service configuration. the bearer token itself is
 // never stored: only its sha256 hash and a short token id for audit entries.
 type config struct {
-	Port               int      `json:"port"`
-	NodeName           string   `json:"node_name,omitempty"`
-	TokenID            string   `json:"token_id,omitempty"`
-	TokenHash          string   `json:"token_hash,omitempty"`
-	AllowRoots         []string `json:"allow_roots"`
-	DenyPaths          []string `json:"deny_paths,omitempty"`
-	AuditPath          string   `json:"audit_path,omitempty"`
-	MaxFileReadBytes   int64    `json:"max_file_read_bytes,omitempty"`
-	MaxDirEntries      int      `json:"max_dir_entries,omitempty"`
-	MaxRequestBytes    int64    `json:"max_request_bytes,omitempty"`
-	RateLimitPerMinute int      `json:"rate_limit_per_minute,omitempty"`
-	CommandLines       bool     `json:"command_lines_enabled,omitempty"`
+	Port       int      `json:"port"`
+	NodeName   string   `json:"node_name,omitempty"`
+	TokenID    string   `json:"token_id,omitempty"`
+	TokenHash  string   `json:"token_hash,omitempty"`
+	AllowRoots []string `json:"allow_roots"`
+	DenyPaths  []string `json:"deny_paths,omitempty"`
+	AuditPath  string   `json:"audit_path,omitempty"`
+	// ProfileRoot is oz's user profile, recorded by the installer. the
+	// service runs as a virtual account whose own profile is not oz's,
+	// so anything profile-relative (diagnose suspects, grant caps) must
+	// resolve against this, never the service account's home.
+	ProfileRoot string `json:"profile_root,omitempty"`
+	// AdminPort is the loopback grant-issuance channel. separate from
+	// Port so tailscale serve (which proxies Port only) can never route
+	// to it. see admin.go.
+	AdminPort             int    `json:"admin_port,omitempty"`
+	GrantDefaultTTLSecond int64  `json:"grant_default_ttl_seconds,omitempty"`
+	GrantMaxTTLSecond     int64  `json:"grant_max_ttl_seconds,omitempty"`
+	MaxFileReadBytes      int64  `json:"max_file_read_bytes,omitempty"`
+	MaxWriteBytes         int64  `json:"max_write_bytes,omitempty"`
+	MaxCopyBytes          int64  `json:"max_copy_bytes,omitempty"`
+	TrashDir              string `json:"trash_dir,omitempty"`
+	MaxDirEntries         int    `json:"max_dir_entries,omitempty"`
+	MaxRequestBytes       int64  `json:"max_request_bytes,omitempty"`
+	RateLimitPerMinute    int    `json:"rate_limit_per_minute,omitempty"`
+	CommandLines          bool   `json:"command_lines_enabled,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
@@ -46,8 +60,27 @@ func (c *config) applyDefaults() {
 	if c.MaxDirEntries == 0 {
 		c.MaxDirEntries = 500
 	}
+	if c.AdminPort == 0 {
+		c.AdminPort = c.Port + 1
+	}
+	if c.GrantDefaultTTLSecond == 0 {
+		c.GrantDefaultTTLSecond = 30 * 60
+	}
+	if c.GrantMaxTTLSecond == 0 {
+		c.GrantMaxTTLSecond = 60 * 60
+	}
+	if c.MaxWriteBytes == 0 {
+		c.MaxWriteBytes = 1 << 20 // 1 MiB of text per create/write
+	}
+	if c.MaxCopyBytes == 0 {
+		c.MaxCopyBytes = 256 << 20
+	}
 	if c.MaxRequestBytes == 0 {
-		c.MaxRequestBytes = 64 << 10
+		// sized to carry a max_write_bytes content payload as json
+		c.MaxRequestBytes = 2 << 20
+	}
+	if c.TrashDir == "" && c.configDir != "" {
+		c.TrashDir = filepath.Join(c.configDir, "trash")
 	}
 	if c.RateLimitPerMinute == 0 {
 		c.RateLimitPerMinute = 120
@@ -72,8 +105,24 @@ func (c *config) validate() error {
 	if c.MaxDirEntries < 1 || c.MaxDirEntries > 10000 {
 		return errors.New("max_dir_entries out of range (1..10000)")
 	}
-	if c.MaxRequestBytes < 1024 || c.MaxRequestBytes > 1<<20 {
-		return errors.New("max_request_bytes out of range (1KiB..1MiB)")
+	if c.AdminPort < 1 || c.AdminPort > 65535 || c.AdminPort == c.Port {
+		return errors.New("admin_port must be a valid port distinct from port")
+	}
+	if c.GrantDefaultTTLSecond < 1 || c.GrantMaxTTLSecond < c.GrantDefaultTTLSecond ||
+		c.GrantMaxTTLSecond > 24*3600 {
+		return errors.New("grant ttl config invalid: need 1 <= default <= max <= 24h")
+	}
+	if c.MaxWriteBytes < 1 || c.MaxWriteBytes > 64<<20 {
+		return errors.New("max_write_bytes out of range (1..64MiB)")
+	}
+	if c.MaxCopyBytes < 1 || c.MaxCopyBytes > 4<<30 {
+		return errors.New("max_copy_bytes out of range")
+	}
+	if c.MaxRequestBytes < 1024 || c.MaxRequestBytes > 16<<20 {
+		return errors.New("max_request_bytes out of range (1KiB..16MiB)")
+	}
+	if c.ProfileRoot != "" && !filepath.IsAbs(expandPath(c.ProfileRoot)) {
+		return fmt.Errorf("profile_root %q is not absolute", c.ProfileRoot)
 	}
 	if c.RateLimitPerMinute < 1 || c.RateLimitPerMinute > 100000 {
 		return errors.New("rate_limit_per_minute out of range")

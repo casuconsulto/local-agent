@@ -200,6 +200,13 @@ func (p *pathPolicy) checkRead(path string) (string, error) {
 	return "", errOutsideAllowRoots
 }
 
+// checkWrite is checkRead under a write name: allow roots and denylist
+// bind writes exactly as they bind reads. grant scope is checked
+// separately by the caller; both must pass.
+func (p *pathPolicy) checkWrite(path string) (string, error) {
+	return p.checkRead(path)
+}
+
 // checkDiagnosePath is for the fixed diagnose catalog only: catalog paths
 // may sit outside the allow roots (caches live in AppData), but the
 // denylist still binds, and callers may only report sizes/metadata for

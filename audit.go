@@ -18,9 +18,10 @@ type auditEntry struct {
 	Seq        int64          `json:"seq"`
 	Time       string         `json:"ts"`
 	Caller     string         `json:"caller"`
-	Event      string         `json:"event"` // tool_call | auth | http
+	Event      string         `json:"event"` // tool_call | auth | http | grant_issued | grant_revoked | grant_expired | grant_revoke_all | admin
 	Tool       string         `json:"tool,omitempty"`
 	Verb       string         `json:"verb,omitempty"`
+	GrantID    string         `json:"grant_id,omitempty"`
 	Args       map[string]any `json:"args,omitempty"`
 	Result     string         `json:"result"` // ok | refused | error
 	Reason     string         `json:"reason,omitempty"`
