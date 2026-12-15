@@ -197,9 +197,22 @@ func osListeningPorts(ctx context.Context) ([]portInfo, error) {
 	return ports, nil
 }
 
-func osDiskSuspects() []suspectPath {
-	profile := os.Getenv("USERPROFILE")
-	local := os.Getenv("LOCALAPPDATA")
+// osDiskSuspects resolves profile-relative suspects against the
+// configured profile root (oz's profile, recorded by the installer),
+// never the service account's own profile: the virtual account's
+// USERPROFILE is C:\WINDOWS\ServiceProfiles\local-agent, which made
+// every profile suspect report missing in the phase 1 proof drill.
+func osDiskSuspects(profileRoot string) []suspectPath {
+	profile := profileRoot
+	if profile == "" {
+		profile = os.Getenv("USERPROFILE")
+	}
+	local := filepath.Join(profile, "AppData", "Local")
+	if profileRoot == "" {
+		if v := os.Getenv("LOCALAPPDATA"); v != "" {
+			local = v
+		}
+	}
 	win := os.Getenv("SystemRoot")
 	if win == "" {
 		win = `C:\Windows`

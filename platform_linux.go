@@ -140,8 +140,11 @@ func osListeningPorts(ctx context.Context) ([]portInfo, error) {
 	return ports, nil
 }
 
-func osDiskSuspects() []suspectPath {
-	home, _ := os.UserHomeDir()
+func osDiskSuspects(profileRoot string) []suspectPath {
+	home := profileRoot
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	j := func(parts ...string) string { return filepath.Join(append([]string{home}, parts...)...) }
 	return []suspectPath{
 		{"downloads", j("Downloads")},

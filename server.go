@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.1.0-phase1-r"
+const version = "0.2.0-phase2a"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -114,7 +114,7 @@ func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"status": "ok", "version": version, "mode": "R", "node": s.agent.cfg.NodeName,
+		"status": "ok", "version": version, "mode": s.agent.mode(), "node": s.agent.cfg.NodeName,
 	})
 }
 
@@ -213,13 +213,13 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": proto,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "local-agent", "version": version},
-			"instructions":    "read-only (R) local agent. write tools do not exist until oz issues a local grant; asking this endpoint for elevation is not a thing it can do.",
+			"instructions":    "gated local agent: read-only (R) by default. write tools appear in tools/list only while a live grant oz issued locally covers them; this endpoint cannot issue, extend, or widen grants, and asking it for elevation is not a thing it can do.",
 		}
 		s.respondAudited(w, req, "initialize", nil, result, nil, start)
 	case "ping":
 		s.respondAudited(w, req, "ping", nil, map[string]any{}, nil, start)
 	case "tools/list":
-		s.respondAudited(w, req, "tools/list", nil, map[string]any{"tools": toolDefs()}, nil, start)
+		s.respondAudited(w, req, "tools/list", nil, map[string]any{"tools": s.agent.listTools()}, nil, start)
 	case "tools/call":
 		s.handleToolCall(w, r, req, start)
 	default:
@@ -234,8 +234,16 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 // respondAudited writes the audit entry before the result leaves the
 // process: if the audit write fails, the result is withheld (fail closed).
 func (s *server) respondAudited(w http.ResponseWriter, req rpcRequest, tool string, args map[string]any, result any, callErr error, start time.Time) {
+	s.respondAuditedMeta(w, req, tool, args, result, callErr, start, nil)
+}
+
+func (s *server) respondAuditedMeta(w http.ResponseWriter, req rpcRequest, tool string, args map[string]any, result any, callErr error, start time.Time, meta *callMeta) {
+	verb, grantID := "R", ""
+	if meta != nil {
+		verb, grantID = meta.verb, meta.grantID
+	}
 	entry := auditEntry{
-		Event: "tool_call", Tool: tool, Verb: "R", Args: summarizeArgs(args),
+		Event: "tool_call", Tool: tool, Verb: verb, GrantID: grantID, Args: summarizeArgs(args),
 		DurationMS: time.Since(start).Milliseconds(),
 	}
 	if callErr != nil {
@@ -272,7 +280,7 @@ func (s *server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	result, callErr := s.agent.callTool(ctx, params.Name, params.Arguments)
+	result, meta, callErr := s.agent.callTool(ctx, params.Name, params.Arguments)
 	if callErr != nil {
 		// tool-level refusal: mcp isError result, not a protocol error,
 		// so the caller reads the reason and the audit shows the refusal.
@@ -280,12 +288,12 @@ func (s *server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 			"content": []map[string]any{{"type": "text", "text": callErr.Error()}},
 			"isError": true,
 		}
-		s.respondAudited(w, req, params.Name, params.Arguments, errResult, callErr, start)
+		s.respondAuditedMeta(w, req, params.Name, params.Arguments, errResult, callErr, start, meta)
 		return
 	}
 	data, err := json.Marshal(result)
 	if err != nil {
-		s.respondAudited(w, req, params.Name, params.Arguments, nil, err, start)
+		s.respondAuditedMeta(w, req, params.Name, params.Arguments, nil, err, start, meta)
 		return
 	}
 	okResult := map[string]any{
@@ -293,18 +301,27 @@ func (s *server) handleToolCall(w http.ResponseWriter, r *http.Request, req rpcR
 		"structuredContent": result,
 		"isError":           false,
 	}
-	s.respondAudited(w, req, params.Name, params.Arguments, okResult, nil, start)
+	s.respondAuditedMeta(w, req, params.Name, params.Arguments, okResult, nil, start, meta)
 }
 
 // summarizeArgs keeps paths and small scalars for the audit log, truncates
-// long strings, and drops anything nested. file contents are never
-// arguments in phase 1, and this keeps it that way if that changes.
+// long strings, and drops anything nested. write-tool content is recorded
+// as a byte count only: contents never land in the audit log.
 func summarizeArgs(args map[string]any) map[string]any {
 	if len(args) == 0 {
 		return nil
 	}
 	out := make(map[string]any, len(args))
 	for k, v := range args {
+		if k == "content" {
+			// file contents never land in the audit log; size only
+			if str, ok := v.(string); ok {
+				out[k] = fmt.Sprintf("<%d bytes>", len(str))
+			} else {
+				out[k] = "<content>"
+			}
+			continue
+		}
 		switch t := v.(type) {
 		case string:
 			if len(t) > 512 {

@@ -32,8 +32,11 @@ func osListeningPorts(ctx context.Context) ([]portInfo, error) {
 	return nil, errors.New("port listing unsupported on " + runtime.GOOS)
 }
 
-func osDiskSuspects() []suspectPath {
-	home, _ := os.UserHomeDir()
+func osDiskSuspects(profileRoot string) []suspectPath {
+	home := profileRoot
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	return []suspectPath{
 		{"downloads", filepath.Join(home, "Downloads")},
 		{"cache", filepath.Join(home, ".cache")},

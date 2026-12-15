@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// local-agent phase 1: read-only MCP agent. R is the resting state and the
-// only state this build has — C/U/D tools, grants, and exec arrive in
-// phase 2 and do not exist here, not even as stubs.
+// local-agent: gated MCP agent. R is the resting state; C/U/D file tools
+// (phase 2a) are exposed only under narrow, expiring grants oz issues
+// through the local admin channel. exec and screenshot are later cuts
+// and do not exist here.
 
 func main() {
 	if len(os.Args) < 2 {
@@ -27,6 +28,16 @@ func main() {
 		err = cmdAudit(os.Args[2:])
 	case "token":
 		err = cmdToken(os.Args[2:])
+	case "grant":
+		err = cmdGrant(os.Args[2:])
+	case "grants":
+		err = cmdGrants(os.Args[2:])
+	case "revoke":
+		err = cmdRevoke(os.Args[2:], false)
+	case "revoke-all":
+		err = cmdRevoke(os.Args[2:], true)
+	case "config":
+		err = cmdConfig(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println("local-agent", version)
 	case "help", "--help", "-h":
@@ -43,17 +54,26 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`local-agent — gated local harness (phase 1: read-only)
+	fmt.Print(`local-agent - gated local harness (R by default, C/U/D under local grants)
 
 usage:
   local-agent serve [--config path]
-  local-agent token generate [--config path] [--allow-root path]... [--port n] [--node name]
+  local-agent grant --verbs UD --path <dir> [--path <dir>]... [--tool name]...
+                    [--ttl 30m] [--hard-delete] [--no-backups]
+                    [--recursive-path <dir>]... --reason "..." [--config path]
+  local-agent grants [--config path]
+  local-agent revoke <grant-id> [--config path]
+  local-agent revoke-all [--config path]
+  local-agent token generate [--config path] [--allow-root path]... [--port n] [--node name] [--profile-root path]
   local-agent token rotate [--config path]
+  local-agent config ensure [--config path] [--profile-root path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
 
 the agent binds 127.0.0.1 only and is reached through tailscale serve.
-write tools do not exist in this build; grants arrive in phase 2.
+grant issuance talks to a separate loopback admin channel and needs the
+admin token file in the config dir (elevated powershell on windows).
+grants are memory-only: restarting the service revokes everything.
 `)
 }
 
@@ -84,14 +104,19 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("audit log: %w (fail closed: not serving)", err)
 	}
 	defer audit.close()
-	a := &agent{cfg: cfg, policy: policy, audit: audit, started: time.Now()}
+	a := newAgent(cfg, policy, audit)
+	admin, err := startAdmin(a)
+	if err != nil {
+		return fmt.Errorf("admin channel: %w (fail closed: not serving)", err)
+	}
+	defer admin.close()
 	srv := newServer(a).httpServer()
 	ln, err := listenLoopback(cfg.Port)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("local-agent %s serving R-only mcp on http://127.0.0.1:%d/mcp (node %s, %d allow roots)\n",
-		version, cfg.Port, cfg.NodeName, len(policy.allowRoots))
+	fmt.Printf("local-agent %s serving mcp on http://127.0.0.1:%d/mcp (node %s, %d allow roots, mode R, admin 127.0.0.1:%d)\n",
+		version, cfg.Port, cfg.NodeName, len(policy.allowRoots), cfg.AdminPort)
 	return runServer(srv, ln)
 }
 
@@ -140,6 +165,7 @@ func cmdToken(args []string) error {
 	node := fs.String("node", "", "node name (generate only; default hostname)")
 	var roots stringList
 	fs.Var(&roots, "allow-root", "allow root path (repeatable; generate only)")
+	profileRoot := fs.String("profile-root", "", "oz's user profile (generate only; recorded for diagnose + grant caps)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -159,10 +185,13 @@ func cmdToken(args []string) error {
 		if *node != "" {
 			cfg.NodeName = *node
 		}
+		if *profileRoot != "" {
+			cfg.ProfileRoot = *profileRoot
+		}
 		if len(roots) > 0 {
 			cfg.AllowRoots = roots
 		} else {
-			cfg.AllowRoots = defaultAllowRoots()
+			cfg.AllowRoots = defaultAllowRoots(cfg.ProfileRoot)
 		}
 	} else if mode == "generate" && cfg.TokenHash != "" {
 		return errors.New("a token already exists; use 'token rotate' to replace it")
@@ -196,10 +225,14 @@ func cmdToken(args []string) error {
 // question, taking tacitus's leaning: downloads/documents/desktop, not the
 // whole profile. the diagnose catalog covers cache/model locations with
 // size-only reporting outside these roots.
-func defaultAllowRoots() []string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
+func defaultAllowRoots(profileRoot string) []string {
+	home := profileRoot
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
 	}
 	var roots []string
 	for _, name := range []string{"Downloads", "Documents", "Desktop"} {
@@ -209,4 +242,190 @@ func defaultAllowRoots() []string {
 		}
 	}
 	return roots
+}
+
+// --- grant cli (issuance channel 1: local, elevated on windows) ---
+
+func loadConfigForAdmin(path string) (*config, error) {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	return cfg, nil
+}
+
+func parseVerbs(s string) ([]string, error) {
+	var out []string
+	for _, r := range strings.ToUpper(strings.ReplaceAll(s, ",", "")) {
+		switch r {
+		case 'C', 'U', 'D':
+			out = append(out, string(r))
+		case ' ', '\t':
+		default:
+			return nil, fmt.Errorf("unknown verb %q in %q (want subset of C, U, D, e.g. UD)", r, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("--verbs is required (subset of C, U, D, e.g. UD)")
+	}
+	return out, nil
+}
+
+func cmdGrant(args []string) error {
+	fs := flag.NewFlagSet("grant", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	verbsFlag := fs.String("verbs", "", "verbs to grant, subset of C U D (e.g. UD)")
+	ttlFlag := fs.String("ttl", "", "grant lifetime, e.g. 5m, 30m (default from config, hard max enforced by the agent)")
+	reason := fs.String("reason", "", "why this grant (required, audited)")
+	hardDelete := fs.Bool("hard-delete", false, "allow permanent delete instead of trash")
+	noBackups := fs.Bool("no-backups", false, "file_write keeps no timestamped backup under this grant")
+	var paths, tools, recursivePaths stringList
+	fs.Var(&paths, "path", "path scope directory (repeatable, required)")
+	fs.Var(&tools, "tool", "narrow to this write tool (repeatable)")
+	fs.Var(&recursivePaths, "recursive-path", "exact path recursive dir_delete may remove (repeatable, must match a --path)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	verbs, err := parseVerbs(*verbsFlag)
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		return errors.New("at least one --path is required")
+	}
+	if strings.TrimSpace(*reason) == "" {
+		return errors.New("--reason is required")
+	}
+	req := grantRequest{
+		Verbs: verbs, Paths: paths, Tools: tools,
+		RecursivePaths: recursivePaths, HardDelete: *hardDelete,
+		Reason: *reason,
+	}
+	if *noBackups {
+		f := false
+		req.Backups = &f
+	}
+	if *ttlFlag != "" {
+		ttl, err := time.ParseDuration(*ttlFlag)
+		if err != nil {
+			return fmt.Errorf("--ttl: %w", err)
+		}
+		req.TTLSeconds = int64(ttl.Seconds())
+		if req.TTLSeconds <= 0 {
+			return errors.New("--ttl must be at least 1s")
+		}
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "issue", Grant: &req})
+	if err != nil {
+		return err
+	}
+	g := resp.Grant
+	fmt.Printf("grant issued: %s\n", g.ID)
+	fmt.Printf("  verbs: %s  paths: %s\n", strings.Join(g.Verbs, ""), strings.Join(g.Paths, ", "))
+	if len(g.Tools) > 0 {
+		fmt.Printf("  tools: %s\n", strings.Join(g.Tools, ", "))
+	}
+	if g.HardDelete {
+		fmt.Printf("  hard_delete: true (permanent delete allowed under this grant)\n")
+	}
+	fmt.Printf("  expires: %s (tools vanish from tools/list then)\n", g.ExpiresAt.Local().Format("2006-01-02 15:04:05 MST"))
+	fmt.Printf("  canonical hash: %s\n", g.canonicalHash())
+	fmt.Printf("revoke early: local-agent revoke %s\n", g.ID)
+	return nil
+}
+
+func cmdGrants(args []string) error {
+	fs := flag.NewFlagSet("grants", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "list"})
+	if err != nil {
+		return err
+	}
+	if len(resp.Grants) == 0 {
+		fmt.Println("no live grants; agent is in R mode")
+		return nil
+	}
+	for _, g := range resp.Grants {
+		fmt.Printf("%s  verbs=%s  expires=%s  paths=%s  reason=%q\n",
+			g.ID, strings.Join(g.Verbs, ""),
+			g.ExpiresAt.Local().Format("15:04:05"),
+			strings.Join(g.Paths, ","), g.Reason)
+	}
+	return nil
+}
+
+func cmdRevoke(args []string, all bool) error {
+	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	if all {
+		resp, err := adminCall(cfg, adminRequest{Op: "revoke_all"})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("revoked %d grant(s); agent is in R mode\n", len(resp.Revoked))
+		return nil
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: local-agent revoke <grant-id>")
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "revoke", ID: fs.Arg(0)})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("revoked %s\n", strings.Join(resp.Revoked, ", "))
+	return nil
+}
+
+// cmdConfig ensure is the upgrade path for config fields added after
+// first install: it records profile_root (and nothing else) without
+// touching the token, allow roots, or audit settings.
+func cmdConfig(args []string) error {
+	if len(args) < 1 || args[0] != "ensure" {
+		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path]")
+	}
+	fs := flag.NewFlagSet("config ensure", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	profileRoot := fs.String("profile-root", "", "oz's user profile to record")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	changed := false
+	if *profileRoot != "" && cfg.ProfileRoot != *profileRoot {
+		cfg.ProfileRoot = *profileRoot
+		changed = true
+	}
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	if changed {
+		if err := cfg.save(*configPath); err != nil {
+			return err
+		}
+		fmt.Printf("config updated: profile_root=%s (token and allow roots preserved)\n", cfg.ProfileRoot)
+	} else {
+		fmt.Println("config already current; nothing changed")
+	}
+	return nil
 }

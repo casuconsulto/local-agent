@@ -16,9 +16,10 @@ import (
 	"unicode/utf8"
 )
 
-// phase 1 exposes read tools only. there is deliberately no write, delete,
-// or exec code path in this build: the surface does not exist, which is
-// stronger than disabled (spec section 10, phase 1).
+// read tools are always exposed. write tools (phase 2a) appear in
+// tools/list only while a live grant covers them; in R mode the list is
+// exactly the 9 reads and calling a write tool refuses and audits.
+// exec and screenshot do not exist in this build at all.
 
 type toolDef struct {
 	Name        string         `json:"name"`
@@ -38,9 +39,9 @@ func prop(typ, desc string) map[string]any {
 	return map[string]any{"type": typ, "description": desc}
 }
 
-func toolDefs() []toolDef {
+func readToolDefs() []toolDef {
 	return []toolDef{
-		{"health", "agent version, mode (always R in phase 1), uptime, node name", schema(map[string]any{})},
+		{"health", "agent version, mode (R or R+grant), uptime, node name, live grant count", schema(map[string]any{})},
 		{"system_info", "os, arch, cpus, ram, uptime, logged-in user", schema(map[string]any{})},
 		{"disk_usage", "per-volume total/used/free; with path, that subtree's size breakdown one level deep",
 			schema(map[string]any{"path": prop("string", "optional absolute path inside an allow root")})},
@@ -80,6 +81,53 @@ func toolDefs() []toolDef {
 	}
 }
 
+// writeToolDefs is the phase 2a C/U/D surface. every write tool requires
+// confirm=true and a non-empty reason, enforced server-side.
+func writeToolDefs() []toolDef {
+	mutation := func(props map[string]any, required ...string) map[string]any {
+		props["confirm"] = prop("boolean", "must be true; every mutation is explicitly confirmed")
+		props["reason"] = prop("string", "why this mutation, recorded in the audit log")
+		return schema(props, append(required, "confirm", "reason")...)
+	}
+	return []toolDef{
+		{"file_create", "create a new text file (create-only; existing path refuses). C grant required",
+			mutation(map[string]any{
+				"path":    prop("string", "absolute path inside a granted path scope"),
+				"content": prop("string", "utf-8 text content, size-capped"),
+			}, "path")},
+		{"dir_create", "create one directory level (create-only). C grant required",
+			mutation(map[string]any{
+				"path": prop("string", "absolute path inside a granted path scope"),
+			}, "path")},
+		{"file_write", "replace an existing text file atomically; timestamped backup unless the grant disabled backups. U grant required",
+			mutation(map[string]any{
+				"path":    prop("string", "absolute path inside a granted path scope"),
+				"content": prop("string", "utf-8 text content, size-capped"),
+			}, "path", "content")},
+		{"file_move", "move a file or directory; dest must not exist; both endpoints inside one grant. U grant required",
+			mutation(map[string]any{
+				"source_path": prop("string", "absolute source path inside a granted path scope"),
+				"dest_path":   prop("string", "absolute dest path inside the same grant"),
+			}, "source_path", "dest_path")},
+		{"file_copy", "copy a file create-only; dest must not exist; both endpoints inside one grant. U grant required",
+			mutation(map[string]any{
+				"source_path": prop("string", "absolute source path inside a granted path scope"),
+				"dest_path":   prop("string", "absolute dest path inside the same grant"),
+			}, "source_path", "dest_path")},
+		{"file_delete", "delete a file to the agent trash dir; hard_delete=true only under a grant issued with hard_delete. D grant required",
+			mutation(map[string]any{
+				"path":        prop("string", "absolute path inside a granted path scope"),
+				"hard_delete": prop("boolean", "permanent delete instead of trash; requires grant hard_delete"),
+			}, "path")},
+		{"dir_delete", "delete a directory: empty by default; recursive only when the grant names this exact path. D grant required",
+			mutation(map[string]any{
+				"path":        prop("string", "absolute path inside a granted path scope"),
+				"recursive":   prop("boolean", "delete the whole tree; requires grant recursive_paths naming this exact path"),
+				"hard_delete": prop("boolean", "permanent delete instead of trash; requires grant hard_delete"),
+			}, "path")},
+	}
+}
+
 var allowedArgs = map[string]map[string]bool{
 	"health": {}, "system_info": {},
 	"disk_usage":   {"path": true},
@@ -89,13 +137,86 @@ var allowedArgs = map[string]map[string]bool{
 	"process_list": {"limit": true, "name_contains": true},
 	"service_list": {"state": true, "limit": true},
 	"diagnose":     {"name": true, "days": true, "min_bytes": true, "limit": true},
+	"file_create":  {"path": true, "content": true, "confirm": true, "reason": true},
+	"dir_create":   {"path": true, "confirm": true, "reason": true},
+	"file_write":   {"path": true, "content": true, "confirm": true, "reason": true},
+	"file_move":    {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_copy":    {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_delete":  {"path": true, "hard_delete": true, "confirm": true, "reason": true},
+	"dir_delete":   {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
 }
 
 type agent struct {
 	cfg     *config
 	policy  *pathPolicy
 	audit   *auditLog
+	grants  *grantStore
+	caps    grantCaps
 	started time.Time
+}
+
+// newAgent wires an agent in R mode: the grant store starts empty, which
+// is what makes restart return to R.
+func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
+	caps := grantCaps{
+		maxTTL:     time.Duration(cfg.GrantMaxTTLSecond) * time.Second,
+		defaultTTL: time.Duration(cfg.GrantDefaultTTLSecond) * time.Second,
+		policy:     policy,
+	}
+	if cfg.configDir != "" {
+		if canon, err := canonicalize(cfg.configDir); err == nil {
+			caps.configDir = canon
+		} else {
+			caps.configDir = cfg.configDir
+		}
+	}
+	if cfg.ProfileRoot != "" {
+		if canon, err := canonicalize(expandPath(cfg.ProfileRoot)); err == nil {
+			caps.profileRoot = canon
+		}
+	}
+	return &agent{
+		cfg: cfg, policy: policy, audit: audit,
+		grants: newGrantStore(), caps: caps, started: time.Now(),
+	}
+}
+
+// auditExpired records lazy grant expiries. best-effort here because the
+// caller-visible operation audits right after; if the audit log is dead,
+// that audit fails and the result is withheld.
+func (a *agent) auditExpired(expired []*grant) {
+	for _, g := range expired {
+		a.audit.append(auditEntry{
+			Event: "grant_expired", GrantID: g.ID, Caller: "local-agent",
+			Result: "ok", Reason: "grant expired: " + g.Reason,
+			Args: map[string]any{"canonical_hash": g.canonicalHash()},
+		})
+	}
+}
+
+// mode is "R" at rest, "R+grant" while any grant is live. no scope
+// details: healthz is unauthenticated.
+func (a *agent) mode() string {
+	n, expired := a.grants.activeCount()
+	a.auditExpired(expired)
+	if n > 0 {
+		return "R+grant"
+	}
+	return "R"
+}
+
+// listTools is the dynamic tools/list: 9 reads always, plus exactly the
+// write tools live grants expose.
+func (a *agent) listTools() []toolDef {
+	defs := readToolDefs()
+	exposed, expired := a.grants.exposedWriteTools()
+	a.auditExpired(expired)
+	for _, d := range writeToolDefs() {
+		if exposed[d.Name] {
+			defs = append(defs, d)
+		}
+	}
+	return defs
 }
 
 func argString(args map[string]any, key string) (string, bool, error) {
@@ -141,43 +262,81 @@ func argBool(args map[string]any, key string) (bool, error) {
 	return b, nil
 }
 
-func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, error) {
+func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, *callMeta, error) {
 	allowed, known := allowedArgs[name]
 	if !known {
-		// includes every C/U/D/exec name: unexposed tools refuse, and the
-		// refusal is audited by the caller.
-		return nil, fmt.Errorf("unknown tool %q: not exposed in R mode", name)
+		// exec, screenshot, grant issuance, anything unexposed: refuse,
+		// and the refusal is audited by the caller. there is no MCP tool
+		// that issues, extends, or widens a grant (principle 3).
+		return nil, &callMeta{verb: "R"}, fmt.Errorf("unknown tool %q: not exposed", name)
 	}
 	for k := range args {
 		if !allowed[k] {
-			return nil, fmt.Errorf("unknown argument %q for %s", k, name)
+			return nil, &callMeta{verb: "R"}, fmt.Errorf("unknown argument %q for %s", k, name)
 		}
+	}
+	if verb, isWrite := writeToolVerbs[name]; isWrite {
+		// unexposed write tools refuse here too (defense in depth:
+		// unexposed is the policy, refusal is the backstop). the write
+		// implementations re-authorize against the exact paths.
+		exposed, expired := a.grants.exposedWriteTools()
+		a.auditExpired(expired)
+		if !exposed[name] {
+			return nil, &callMeta{verb: verb, mutation: true},
+				fmt.Errorf("tool %q is not exposed: no live grant covers it (grants are issued locally by oz)", name)
+		}
+		switch name {
+		case "file_create":
+			return a.fileCreate(args)
+		case "dir_create":
+			return a.dirCreate(args)
+		case "file_write":
+			return a.fileWrite(args)
+		case "file_move":
+			return a.fileMoveCopy(args, "file_move")
+		case "file_copy":
+			return a.fileMoveCopy(args, "file_copy")
+		case "file_delete":
+			return a.fileDelete(args)
+		case "dir_delete":
+			return a.dirDelete(args)
+		}
+	}
+	read := func(v any, err error) (any, *callMeta, error) {
+		return v, &callMeta{verb: "R"}, err
 	}
 	switch name {
 	case "health":
-		return map[string]any{
-			"version": version, "mode": "R", "node": a.cfg.NodeName,
+		n, expired := a.grants.activeCount()
+		a.auditExpired(expired)
+		mode := "R"
+		if n > 0 {
+			mode = "R+grant"
+		}
+		return read(map[string]any{
+			"version": version, "mode": mode, "node": a.cfg.NodeName,
 			"uptime_seconds": int64(time.Since(a.started).Seconds()),
-			"tools":          len(toolDefs()), "allow_roots": len(a.policy.allowRoots),
-		}, nil
+			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
+			"live_grants": n,
+		}, nil)
 	case "system_info":
-		return osSystemInfo(), nil
+		return read(osSystemInfo(), nil)
 	case "disk_usage":
-		return a.diskUsage(ctx, args)
+		return read(a.diskUsage(ctx, args))
 	case "dir_list":
-		return a.dirList(args)
+		return read(a.dirList(args))
 	case "file_read":
-		return a.fileRead(args)
+		return read(a.fileRead(args))
 	case "file_stat":
-		return a.fileStat(args)
+		return read(a.fileStat(args))
 	case "process_list":
-		return a.processList(ctx, args)
+		return read(a.processList(ctx, args))
 	case "service_list":
-		return a.serviceList(ctx, args)
+		return read(a.serviceList(ctx, args))
 	case "diagnose":
-		return a.diagnose(ctx, args)
+		return read(a.diagnose(ctx, args))
 	}
-	return nil, fmt.Errorf("unknown tool %q", name)
+	return nil, &callMeta{verb: "R"}, fmt.Errorf("unknown tool %q", name)
 }
 
 func (a *agent) checkedPathArg(args map[string]any) (string, error) {
@@ -522,7 +681,7 @@ func (a *agent) diagDiskSuspects(ctx context.Context) (any, error) {
 	}
 	var out []suspect
 	budget := 600_000 // shared across the catalog, so one huge cache cannot starve the rest
-	for _, s := range osDiskSuspects() {
+	for _, s := range osDiskSuspects(a.cfg.ProfileRoot) {
 		entry := suspect{Label: s.Label, Path: s.Path, Exists: pathExists(s.Path)}
 		if entry.Exists {
 			canon, err := a.policy.checkDiagnosePath(s.Path)

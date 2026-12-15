@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 type testRig struct {
@@ -55,7 +54,7 @@ func newTestRig(t *testing.T) *testRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(audit.close)
-	a := &agent{cfg: cfg, policy: policy, audit: audit, started: time.Now()}
+	a := newAgent(cfg, policy, audit)
 	srv := httptest.NewServer(newServer(a).handler())
 	t.Cleanup(srv.Close)
 	return &testRig{agent: a, server: srv, token: token, root: root, outside: outside, audit: cfg.AuditPath}
@@ -410,10 +409,10 @@ func TestTokenStoredAsHashOnly(t *testing.T) {
 func TestCallToolDirectGate(t *testing.T) {
 	rig := newTestRig(t)
 	ctx := context.Background()
-	if _, err := rig.agent.callTool(ctx, "file_delete", map[string]any{"path": rig.root}); err == nil {
+	if _, _, err := rig.agent.callTool(ctx, "file_delete", map[string]any{"path": rig.root}); err == nil {
 		t.Fatal("file_delete callable in phase 1")
 	}
-	if _, err := rig.agent.callTool(ctx, "health", map[string]any{"surprise": true}); err == nil {
+	if _, _, err := rig.agent.callTool(ctx, "health", map[string]any{"surprise": true}); err == nil {
 		t.Fatal("unknown argument accepted")
 	}
 }
