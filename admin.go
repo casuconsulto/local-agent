@@ -88,6 +88,9 @@ func startAdmin(a *agent) (*adminServer, error) {
 		os.Remove(tokenPath)
 		return nil, fmt.Errorf("admin listen: %w", err)
 	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		a.cfg.AdminPort = tcpAddr.Port // records the ephemeral port when configured 0 (tests)
+	}
 	s := &adminServer{agent: a, token: token, ln: ln, limiter: newRateLimiter(60)}
 	go s.serve()
 	return s, nil

@@ -106,7 +106,11 @@ func (a *agent) checkedWritePath(args map[string]any, key string) (string, error
 // refusal does not distinguish "no grant" from "grant does not cover
 // this": both are just not exposed for this call.
 func (a *agent) authorizeWrite(tool string, paths ...string) (*grant, error) {
-	g, expired := a.grants.authorize(tool, paths...)
+	return a.authorizeWriteWhere(tool, nil, paths...)
+}
+
+func (a *agent) authorizeWriteWhere(tool string, pred func(*grant) bool, paths ...string) (*grant, error) {
+	g, expired := a.grants.authorizeWhere(tool, pred, paths...)
 	a.auditExpired(expired)
 	if g == nil {
 		return nil, fmt.Errorf("%s is not exposed for that path: no live grant covers it (grants are issued locally by oz)", tool)
@@ -445,14 +449,19 @@ func (a *agent) fileDelete(args map[string]any) (any, *callMeta, error) {
 	if err != nil {
 		return nil, &callMeta{verb: "D", mutation: true}, err
 	}
-	g, err := a.authorizeWrite("file_delete", canon)
+	var pred func(*grant) bool
+	if hard {
+		pred = func(g *grant) bool { return g.HardDelete }
+	}
+	g, err := a.authorizeWriteWhere("file_delete", pred, canon)
 	if err != nil {
+		if hard {
+			return nil, &callMeta{verb: "D", mutation: true},
+				errors.New("hard delete requires a live grant issued with hard_delete covering that path; trash delete is the default")
+		}
 		return nil, &callMeta{verb: "D", mutation: true}, err
 	}
 	meta := &callMeta{verb: "D", mutation: true, grantID: g.ID}
-	if hard && !g.HardDelete {
-		return nil, meta, errors.New("hard delete requires a grant issued with hard_delete; this grant deletes to trash only")
-	}
 	info, err := os.Stat(canon)
 	if err != nil {
 		return nil, meta, errors.New("path does not exist")
@@ -497,14 +506,29 @@ func (a *agent) dirDelete(args map[string]any) (any, *callMeta, error) {
 	if err != nil {
 		return nil, &callMeta{verb: "D", mutation: true}, err
 	}
-	g, err := a.authorizeWrite("dir_delete", canon)
+	pred := func(g *grant) bool {
+		if hard && !g.HardDelete {
+			return false
+		}
+		if recursive {
+			for _, rp := range g.RecursivePaths {
+				if normalizeForCompare(rp) == normalizeForCompare(canon) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	g, err := a.authorizeWriteWhere("dir_delete", pred, canon)
 	if err != nil {
+		if hard || recursive {
+			return nil, &callMeta{verb: "D", mutation: true},
+				errors.New("recursive/hard dir_delete requires a live grant naming this exact path in recursive_paths (and hard_delete for permanent delete)")
+		}
 		return nil, &callMeta{verb: "D", mutation: true}, err
 	}
 	meta := &callMeta{verb: "D", mutation: true, grantID: g.ID}
-	if hard && !g.HardDelete {
-		return nil, meta, errors.New("hard delete requires a grant issued with hard_delete; this grant deletes to trash only")
-	}
 	info, err := os.Stat(canon)
 	if err != nil {
 		return nil, meta, errors.New("path does not exist")
@@ -526,15 +550,6 @@ func (a *agent) dirDelete(args map[string]any) (any, *callMeta, error) {
 		return nil, meta, errors.New("refusing to delete the profile root")
 	}
 	if recursive {
-		exact := false
-		for _, rp := range g.RecursivePaths {
-			if normalizeForCompare(rp) == normalizeForCompare(canon) {
-				exact = true
-			}
-		}
-		if !exact {
-			return nil, meta, errors.New("recursive dir_delete requires the grant to name this exact path in recursive_paths")
-		}
 		if err := refuseTreeLinks(canon); err != nil {
 			return nil, meta, err
 		}

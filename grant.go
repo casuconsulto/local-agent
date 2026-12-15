@@ -532,9 +532,19 @@ func (s *grantStore) exposedWriteTools() (tools map[string]bool, expired []*gran
 // cover all endpoints (move/copy), so two narrow grants cannot combine
 // into a wider one neither issuer approved.
 func (s *grantStore) authorize(tool string, paths ...string) (found *grant, expired []*grant) {
+	return s.authorizeWhere(tool, nil, paths...)
+}
+
+// authorizeWhere additionally requires pred(g): hard_delete and recursive
+// deletes must land on a grant that actually carries those flags, not
+// merely the first grant covering the path.
+func (s *grantStore) authorizeWhere(tool string, pred func(*grant) bool, paths ...string) (found *grant, expired []*grant) {
 	active, expired := s.list()
 	for _, g := range active {
 		if !g.coversTool(tool) {
+			continue
+		}
+		if pred != nil && !pred(g) {
 			continue
 		}
 		ok := true

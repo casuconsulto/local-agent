@@ -78,12 +78,27 @@ func normalizeForCompare(path string) string {
 }
 
 func within(root, path string) bool {
-	r := normalizeForCompare(root)
-	p := normalizeForCompare(path)
+	return withinFold(root, path, runtime.GOOS == "windows")
+}
+
+// withinFold is within with explicit case-folding, so windows semantics
+// are fixture-testable on any os. separators unify to / when folding.
+func withinFold(root, path string, fold bool) bool {
+	norm := func(p string) string {
+		if fold {
+			return normalizeCanonicalPath(p, true)
+		}
+		return filepath.Clean(p)
+	}
+	r := norm(root)
+	p := norm(path)
 	if p == r {
 		return true
 	}
 	sep := string(filepath.Separator)
+	if fold {
+		sep = "/"
+	}
 	if !strings.HasSuffix(r, sep) {
 		r += sep
 	}
