@@ -41,6 +41,20 @@ remain. amended once more ~12:26 CST: oz added the apex —
 shouldn't be able to do that" — so the preset also carries
 `https://casuconsulto.click` explicitly (section 4).
 
+amended Dec 15, 2026: phase 1 installed on the Lenovo and proven end
+to end through the connector (unauthenticated 401, exactly nine read
+tools, health mode R, diagnose answered, denylist refusal, audit
+chain verified). three first-install bugs were found and fixed the
+same day: icacls grants ran before service registration, sc.exe
+options passed as combined strings broke on the space in the virtual
+account name, and the service code registered a control handler
+without StartServiceCtrlDispatcher. the old tailnet's admin account
+was unreachable, so the vm and Lenovo moved to a new tailnet with
+https certificates enabled and serve tailnet-only. oz then
+commissioned the phone approval transport spec (section 4, "phone
+approval") ahead of phase 2 grants, so the grant build does not
+bake in a local-only issuance assumption.
+
 ## 1. purpose
 
 let tacitus run commands and inspect files on oz's local machine (first
@@ -80,10 +94,12 @@ verified starting facts (Dec 14, 2026):
    alone call it. (calls to unexposed tools still refuse, defense in
    depth — unexposed is the policy, refusal is the backstop.)
 3. **the agent cannot escalate itself.** no MCP tool issues, extends,
-   or widens a grant. grants originate locally on the machine (cli /
-   tray, oz physically or remotely present at the machine) or arrive
-   through the phase-0 ssh channel. if tacitus could grant itself
-   write access, the gate would be theater.
+   or widens a grant. grants originate from oz: locally on the
+   machine (cli / tray), through a signed phone approval (section 4),
+   or through the phase-0 ssh channel while it exists. tacitus may
+   *propose* a grant's exact scope; only oz's local action or oz's
+   signature over that exact scope can issue it. if tacitus could
+   grant itself write access, the gate would be theater.
 4. **grants are narrow and mortal.** a grant names verbs (any subset
    of C, U, D separately), path scopes, an expiry, and a reason.
    default ttl 30 minutes. grants live in memory only: restarting the
@@ -254,13 +270,179 @@ a grant with a clock on it.
    how grants get issued before the tray exists, and the break-glass
    path after.
 
-explicitly not a channel: the MCP endpoint itself. no tool, no
-"request elevation" flow inside the protocol. if tacitus needs write
-access, it asks oz in chat; oz issues the grant through a local
-channel; the tools appear. the asking happens in the open. screenshot
-targets outside the standing preset follow exactly this path — a
+explicitly not a channel: the MCP endpoint itself as an *issuer*. no
+tool issues, extends, or widens a grant, and there is no
+"request elevation" flow that ends in tools appearing without oz.
+phase 2 adds one narrow exception that is not issuance: a
+*proposal* tool (below) that records an exact proposed scope for oz
+to approve or deny elsewhere. a proposal exposes nothing, and the
+asking still happens in the open, in chat, first. screenshot targets
+outside the standing preset follow exactly this path — a
 case-by-case request in chat, approved (or not) by oz issuing a
-grant naming the patterns; there is no in-protocol way to ask.
+grant naming the patterns, locally or by signed phone approval.
+
+### phone approval (specced Dec 15, 2026; phase 2b)
+
+the problem: every issuance channel above assumes oz is at the
+machine or can ssh to it. oz's actual pattern is a laptop that
+spends most of its time closed, used sitting somewhere for a while,
+no sim, phone in pocket. the useful case is narrower than "approve
+from anywhere": the laptop is open and awake somewhere, oz has
+stepped away from it, tacitus needs a narrow grant, and approval
+has to reach oz's phone and come back in a form nobody else can
+mint. a gated system whose approvals only work at the keyboard is
+a lock oz opens for himself.
+
+named plainly: phone approval solves authorization, not
+availability. it does not wake a closed or sleeping laptop, and
+nothing in this section pretends otherwise. wake behavior, lid
+policy, and ac sleep settings are a separate availability question
+with their own tradeoffs, not smuggled in here.
+
+requirements, from the dec 15 commission:
+
+- tacitus cannot mint, widen, extend, or replay an approval.
+- someone standing at the open, unlocked laptop cannot approve.
+  local presence is not approval; that is the whole point.
+- a replayed, stale, or scope-edited approval is worthless.
+- what oz sees on the phone is exactly what gets issued. no field
+  can change between his tap and the agent's grant state.
+- denial and timeout are denials, never silence that later becomes
+  a grant. one pending request at a time.
+- the transport is untrusted. chat, push, discord, casu-mcp, the
+  tailnet: any of them may carry the request and the response, and
+  none of them can forge either. if a channel can forge it, the
+  channel is the issuer and the design has failed.
+
+#### design: signed approval, untrusted transport
+
+oz's phone holds a signing key. the agent holds only the enrolled
+public key, pinned in config. an approval is a signature over the
+canonical bytes of one exact grant proposal plus a single-use
+nonce. everything else — notification, relay, storage — is
+plumbing that can drop or delay messages but cannot create one.
+
+the key is a passkey (webauthn) enrolled for an approval origin
+under casuconsulto.click. passkeys are the right shape here: the
+private key never leaves the phone's secure enclave / credential
+manager, use requires oz's biometric or device pin, the signature
+is bound to the origin so a lookalike page cannot harvest it, and
+there is no shared secret for tacitus, the relay, or the laptop to
+leak. a typed passcode or totp is explicitly declined: anything
+oz can type, tacitus can be talked into asking for, a page can
+phish, and a code seen once can be replayed inside its window.
+a bearer approval link is declined for the same reason. a
+casu-deck card on the laptop is declined: it approves from the
+machine oz walked away from. muse's own approval cards are
+declined as the issuance mechanism: their semantics belong to the
+platform, the agent cannot verify what scope was shown, and the
+gate must not depend on a surface tacitus itself can invoke.
+
+flow:
+
+1. tacitus asks oz in chat, in the open, with the exact scope it
+   wants and why. no chat ask, no proposal. this is a social
+   invariant the code cannot enforce and the audit makes visible:
+   every proposal lands in the audit log with its reason.
+2. tacitus submits the proposal through the proposal tool
+   (`grant_propose`, below). the agent canonicalizes and validates
+   it against hard caps, stores it as the single pending request
+   with a fresh 128-bit nonce and a 5-minute expiry, audits it,
+   and returns a request id. no tools appear. the proposal tool
+   is rate-limited, refuses while another request is pending, and
+   imposes a cooldown after a denial, so approval fatigue cannot
+   be farmed by repetition.
+3. the pending request is announced to oz's phone. transport is
+   interchangeable and untrusted: a push or chat message carrying
+   only the request id and a link to the approval page. the link
+   is not a credential; opening it shows the proposal, approving
+   requires the passkey.
+4. the approval page renders the proposal from the same canonical
+   bytes that will be hashed — verbs, paths, tools, urls, ttl,
+   reason, node, expiry — in plain language, with destructive
+   scope (D, exec, broad paths) visually loud. oz can approve,
+   deny, or narrow the scope; narrowing produces a new canonical
+   proposal that he signs, never an edit applied after signing.
+   widening on the phone is not offered.
+5. approving runs a webauthn assertion whose challenge is
+   `sha256(canonical_proposal_bytes || nonce || node_id)`. the
+   signed assertion travels back over any transport: posted to a
+   relay the agent polls outbound, posted directly to the agent
+   through serve if the phone is on the tailnet, or pasted by oz
+   into chat as a last resort. the relay is a mailbox, not an
+   authority; casu-mcp is the natural mailbox because the
+   la.playa command channel already proves the polling shape, but
+   the agent trusts nothing it reads there until the signature
+   verifies.
+6. the agent verifies: signature against the enrolled public key,
+   challenge matches the pending proposal's canonical hash and
+   nonce, nonce unused and unexpired, node id is this node, scope
+   still inside hard caps. only then does the grant exist, with
+   `issued_by: "oz-phone-passkey"`, the request id, and the
+   assertion hash in the audit entry. the nonce is burned whether
+   the answer was approve, deny, or garbage.
+7. tacitus learns the outcome by polling the proposal's status or
+   by tools/list changing. a denial is a normal result with oz's
+   optional text, same contract as casu-deck cards.
+
+canonicalization is part of the security boundary, not formatting:
+one deterministic byte encoding (sorted keys, normalized windows
+paths — absolute, cleaned, case-folded for comparison, junction
+targets resolved where the path exists), defined in code with
+fixture tests, used identically by the agent, the approval page,
+and the audit hash. if the page and the agent ever disagree about
+the bytes, approvals fail closed and loudly, never approximately.
+
+#### enrollment and revocation
+
+- enrollment is a local ceremony, never remote: `local-agent
+  approve enroll` in an elevated local window shows a one-time
+  enrollment code / qr; oz opens the approval origin on the
+  phone, enters it, registers the passkey; the agent pins the
+  credential id and public key in config and proves the loop with
+  a test signature over a harmless fixed challenge before the key
+  can approve anything. enrollment, like token generation, is a
+  trust-root act that happens at the machine.
+- more than one key may be enrolled (phone plus a backup), each
+  named, each independently revocable. the audit names which key
+  approved.
+- revocation is local and immediate: `local-agent approve revoke
+  <key-name>` in an elevated window, plus revoke-all for grants.
+  a signed phone message can also revoke all live grants and
+  cancel the pending request — revocation is safe to accept from
+  the phone because it only ever narrows access. enrolling a new
+  key from the phone alone is never accepted.
+- a lost phone means: revoke its key locally, grants already
+  issued still expire on their own clocks, nothing about the
+  loss widens access. passkey sync across oz's own devices is
+  his platform choice; the agent only ever sees public keys.
+
+#### hard caps the signature cannot override
+
+a valid signature over an out-of-policy scope still refuses.
+caps are agent-side and not negotiable by proposal, page, or
+relay: ttl at or under the configured maximum; paths inside the
+allow roots' parent scope and never the agent config/audit tree,
+credential stores, or the whole profile; verbs and tools from
+the known set, exec only when explicitly named; urls inside the
+standing preset or named explicitly in the signed scope. this
+bounds the blast radius of a coerced or fat-fingered approval to
+"narrow and mortal," which is the grant design already.
+
+#### what this does not solve
+
+- a compromised phone with oz's biometric available to an
+  attacker is oz, for approval purposes. that is the accepted
+  root of trust, same as the elevated local window.
+- approval fatigue is mitigated (one pending, cooldown, loud
+  destructive scope, chat ask first), not eliminated. if oz
+  starts tapping approve without reading, the gate is social
+  theater again; the audit at least makes that visible.
+- the relay and notification path can censor or delay. denial by
+  silence is the failure mode, which fails closed.
+- availability: closed laptop, asleep laptop, dead network. the
+  proposal expires in 5 minutes and tacitus asks again later, in
+  chat, like a person.
 
 ## 5. tools
 
@@ -592,12 +774,27 @@ be written, mutations refuse (principle 6).
   prove: tacitus answers "what ate the disk" end to end through the
   agent, unauthenticated request 401s, denylist read refuses, audit
   chain verifies.
-- **phase 2 — grants + C_UD.** grant state, local cli, dynamic
-  tools/list, C/U/D tools, gated exec, confirm+reason enforcement.
-  prove the gate with tests (section 11) and a live drill: R mode
-  tools/list has no writes; oz issues a 5-minute D grant scoped to a
-  scratch dir; delete works there and refuses outside it; grant
-  expires; tools vanish; audit shows the whole arc.
+- **phase 2a — grants + C_UD, local issuance.** grant state, local
+  cli, dynamic tools/list, C/U/D tools, gated exec (if oz rules it
+  in), confirm+reason enforcement. prove the gate with tests
+  (section 11) and a live drill: R mode tools/list has no writes;
+  oz issues a 5-minute D grant scoped to a scratch dir; delete
+  works there and refuses outside it; grant expires; tools vanish;
+  audit shows the whole arc. the canonical grant encoding and hard
+  caps from the phone-approval design land here, even though only
+  the local cli issues, so 2b adds a signer, not a second grant
+  shape.
+- **phase 2b — phone approval.** proposal tool, pending-request
+  state, passkey enrollment ceremony, approval page under
+  casuconsulto.click, untrusted relay mailbox (casu-mcp polling
+  shape), signature verification against pinned public keys,
+  denial/cooldown, signed revoke-all. prove: oz approves a narrow
+  grant from the phone while away from the laptop and the tools
+  appear; a replayed assertion refuses; a scope-edited assertion
+  refuses; an assertion from an unenrolled key refuses; denial
+  and 5-minute timeout both leave R untouched; someone at the
+  laptop with no phone key cannot approve; audit shows proposal,
+  signature hash, key name, and outcome for every attempt.
 - **phase 2.5 — gated screenshot.** depends on phase 2's grant state
   and dynamic tools/list being proven by the live drill; explicitly
   not phase 1 (it is not an R tool and phase 1 compiles in no write
@@ -639,6 +836,28 @@ the gate is the product; tests target it first.
 - unauthenticated and wrong-token requests 401; admin channel
   unreachable through serve.
 - restart during a live grant returns to R.
+- phone approval (phase 2b): proposal alone exposes no tools;
+  second proposal while one is pending refuses; proposal after a
+  denial inside the cooldown refuses.
+- valid signature over the exact canonical proposal issues exactly
+  that scope; any byte changed after signing (verb added, path
+  widened, ttl extended, reason swapped) refuses.
+- replayed assertion refuses (nonce burned on approve, deny, and
+  garbage alike); expired proposal refuses even with a valid
+  signature; assertion for another node id refuses.
+- unenrolled key, revoked key, and wrong-origin assertion all
+  refuse and audit. enrollment without the local one-time code
+  refuses; a newly enrolled key cannot approve until its test
+  signature verifies.
+- hard caps bind the signature: over-max ttl, config/audit tree
+  path, whole-profile path, and unnamed exec refuse even when
+  validly signed.
+- canonicalization fixtures: same proposal from agent and approval
+  page produces identical bytes and hash, including windows path
+  case, trailing separators, and junction targets.
+- signed revoke-all from the phone kills live grants and the
+  pending request; signed anything-else from the phone (enroll,
+  widen, extend) refuses.
 - screenshot (phase 2.5): absent from tools/list in R, under a C
   grant that does not name it, and under a named grant with no
   `urls`; present only when verb, tool, paths, and urls all line up.
@@ -695,7 +914,23 @@ the gate is the product; tests target it first.
   account with granted read access to the allow roots (more setup,
   real containment). tacitus leans dedicated account.
 - exec in v1 of phase 2, or file tools only until the gate has a
-  track record?
+  track record? (tacitus leans file tools first in 2a, exec as its
+  own later cut: exec is C+U+D with arbitrary argv, the widest
+  surface, and the gate should have a drill behind it before it
+  exists.)
+- phone approval origin: `approve.casuconsulto.click` proposed.
+  the origin is part of the passkey binding, so it is chosen once
+  and kept; renaming it later means re-enrolling every key.
+- phone approval notification transport: chat message, push, or
+  both. transport is untrusted either way; this is purely which
+  buzz oz actually notices. (tacitus leans chat first — the ask
+  already happens there — push only if chat proves easy to miss.)
+- proposal expiry 5 minutes and denial cooldown (15 minutes
+  proposed): long enough to walk back to the phone, short enough
+  that a stale yes cannot land in a changed situation.
+- backup key: enroll a second key at the ceremony (another
+  device, a hardware key) or accept local-only recovery if the
+  phone is lost?
 - phase-0 ssh end state: disable after phase 3 (proposed) or keep
   as permanent break-glass with the tradeoff recorded.
 - tray app in phase 3, or cli-only forever?
