@@ -17,12 +17,19 @@ import (
 
 // minimal windows service control manager integration, stdlib only, so the
 // same exe runs as a service (install.ps1) and in a console (debugging).
-// if the SCM is not the parent, RegisterServiceCtrlHandlerEx fails with
-// ERROR_FAILED_SERVICE_CONTROLLER_CONNECT and we fall back to console mode.
+// the SCM contract: the process must call StartServiceCtrlDispatcher,
+// which blocks and invokes serviceMain on its own thread; serviceMain
+// registers the control handler and reports status. registering a handler
+// without the dispatcher (the original shape here) never connects, and
+// the SCM kills the start after 30s with events 7009/7000 — exactly what
+// the first Lenovo install did on dec 15 2026. if the SCM is not the
+// parent, the dispatcher fails with ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+// and we fall back to console mode.
 
 const (
 	serviceWin32OwnProcess = 0x00000010
 	serviceStopped         = 0x00000001
+	serviceStartPending    = 0x00000002
 	serviceStopPending     = 0x00000003
 	serviceRunning         = 0x00000004
 	serviceAcceptStop      = 0x00000001
@@ -43,15 +50,25 @@ type serviceStatus struct {
 	WaitHint                uint32
 }
 
+type serviceTableEntry struct {
+	ServiceName *uint16
+	ServiceProc uintptr
+}
+
 var (
 	advapi32                  = syscall.NewLazyDLL("advapi32.dll")
 	procRegisterCtrlHandlerEx = advapi32.NewProc("RegisterServiceCtrlHandlerExW")
 	procSetServiceStatus      = advapi32.NewProc("SetServiceStatus")
+	procStartCtrlDispatcher   = advapi32.NewProc("StartServiceCtrlDispatcherW")
 	svcStopOnce               sync.Once
 	svcStopCh                 = make(chan struct{})
 	svcStatusHandle           uintptr
 	svcCtrlCallback           uintptr // kept alive for the process lifetime
-	svcCurrentState           uint32  = serviceRunning
+	svcMainCallback           uintptr
+	svcCurrentState           uint32 = serviceStartPending
+	svcServer                 *http.Server
+	svcListener               net.Listener
+	svcRunErr                 error
 )
 
 func svcSetStatus(state uint32) {
@@ -61,7 +78,7 @@ func svcSetStatus(state uint32) {
 		CurrentState:     state,
 		ControlsAccepted: serviceAcceptStop | serviceAcceptShutdown,
 	}
-	if state == serviceStopPending {
+	if state == serviceStopPending || state == serviceStartPending {
 		status.WaitHint = 10000
 	}
 	procSetServiceStatus.Call(svcStatusHandle, uintptr(unsafe.Pointer(&status)))
@@ -83,34 +100,57 @@ func runServer(srv *http.Server, ln net.Listener) error {
 	if err != nil {
 		return err
 	}
-	svcCtrlCallback = syscall.NewCallback(svcHandler)
-	handle, _, callErr := procRegisterCtrlHandlerEx.Call(
-		uintptr(unsafe.Pointer(name)), svcCtrlCallback, 0)
-	if handle == 0 {
+	svcServer, svcListener = srv, ln
+	svcMainCallback = syscall.NewCallback(svcMain)
+	table := []serviceTableEntry{
+		{ServiceName: name, ServiceProc: svcMainCallback},
+		{ServiceName: nil, ServiceProc: 0},
+	}
+	// blocks until the service stops; svcMain runs on a dispatcher thread.
+	ret, _, callErr := procStartCtrlDispatcher.Call(uintptr(unsafe.Pointer(&table[0])))
+	if ret == 0 {
 		if errno, ok := callErr.(syscall.Errno); ok && errno == errFailedController {
 			return runConsole(srv, ln) // not started by the SCM
 		}
 		return callErr
 	}
+	return svcRunErr
+}
+
+// svcMain is the SERVICE_MAIN_FUNCTION the dispatcher invokes. it owns the
+// handler registration and the running/stopped status reports.
+func svcMain(argc, argv uintptr) uintptr {
+	name, err := syscall.UTF16PtrFromString("local-agent")
+	if err != nil {
+		svcRunErr = err
+		return 0
+	}
+	svcCtrlCallback = syscall.NewCallback(svcHandler)
+	handle, _, callErr := procRegisterCtrlHandlerEx.Call(
+		uintptr(unsafe.Pointer(name)), svcCtrlCallback, 0)
+	if handle == 0 {
+		svcRunErr = callErr
+		return 0
+	}
 	svcStatusHandle = handle
-	svcSetStatus(serviceRunning)
+	svcSetStatus(serviceStartPending)
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
+	go func() { errCh <- svcServer.Serve(svcListener) }()
+	svcSetStatus(serviceRunning)
 	select {
 	case err := <-errCh:
 		svcSetStatus(serviceStopped)
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+		if !errors.Is(err, http.ErrServerClosed) {
+			svcRunErr = err
 		}
-		return err
 	case <-svcStopCh:
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		err := srv.Shutdown(ctx)
+		svcRunErr = svcServer.Shutdown(ctx)
 		svcSetStatus(serviceStopped)
-		return err
 	}
+	return 0
 }
 
 func runConsole(srv *http.Server, ln net.Listener) error {
