@@ -55,6 +55,22 @@ commissioned the phone approval transport spec (section 4, "phone
 approval") ahead of phase 2 grants, so the grant build does not
 bake in a local-only issuance assumption.
 
+amended Dec 15, 2026 (evening): oz approved the phone-approval
+shape and commissioned phase 2a, file tools only — exec stays a
+later cut (tacitus's lean, stated when oz chose). phase 2a is
+built: memory-only grants, canonical grant encoding + hard caps,
+local cli issuance over a loopback admin channel, dynamic
+tools/list, C/U/D file tools with confirm+reason and pre-mutation
+audit, trash delete, diagnose profile_root fix, installer upgrade
+path. proof level, honestly: unit/integration tests on the vm
+(24 tests, section 11 2a subset) plus a linux end-to-end smoke
+through the real binary and cli; windows cross-compile and vet
+clean. NOT yet proven: the live drill on the Lenovo (upgrade
+install, oz issuing a grant locally, delete in a scratch dir,
+expiry, audit arc), windows acl behavior of the admin token file,
+and junction escapes on ntfs. those wait for oz at the machine;
+nothing was installed on the Lenovo from the vm.
+
 ## 1. purpose
 
 let tacitus run commands and inspect files on oz's local machine (first
@@ -261,7 +277,17 @@ a grant with a clock on it.
    --path C:\Users\oz\Downloads --ttl 30m --reason "..."`, plus
    `local-agent grants`, `local-agent revoke <id>`,
    `local-agent revoke-all`. talks to the service over a loopback
-   admin socket / named pipe that is never exposed through serve.
+   admin channel that is never exposed through serve. built shape
+   (phase 2a): a second loopback tcp port (`admin_port`, default
+   port+1; serve proxies only the mcp port) authenticated by an
+   admin token file in the config directory, regenerated every
+   service start. chosen over a named pipe with an acl because
+   stdlib-only pipe acls are untestable from the vm and would fail
+   first on the Lenovo, while the config-dir acl (SYSTEM,
+   Administrators, service) is already proven by the phase 1
+   install — so issuance requires an elevated window, and a random
+   local process, another user, or oz's non-elevated processes
+   cannot mint grants.
 2. **tray app** (phase 3, optional): same operations with a visible
    indicator when a grant is live — oz should be able to *see* that
    his machine is writable right now.
@@ -775,8 +801,8 @@ be written, mutations refuse (principle 6).
   agent, unauthenticated request 401s, denylist read refuses, audit
   chain verifies.
 - **phase 2a — grants + C_UD, local issuance.** grant state, local
-  cli, dynamic tools/list, C/U/D tools, gated exec (if oz rules it
-  in), confirm+reason enforcement. prove the gate with tests
+  cli, dynamic tools/list, C/U/D file tools (exec deferred to its
+  own later cut, oz Dec 15 2026), confirm+reason enforcement. prove the gate with tests
   (section 11) and a live drill: R mode tools/list has no writes;
   oz issues a 5-minute D grant scoped to a scratch dir; delete
   works there and refuses outside it; grant expires; tools vanish;
@@ -824,7 +850,8 @@ the gate is the product; tests target it first.
 - tools/list in R contains zero C/U/D/exec tools.
 - calling an unexposed tool in R refuses and audits.
 - grant with only U exposes U tools, not C or D; exec requires C+U+D
-  and the named tool.
+  and the named tool (exec itself is a later cut; in 2a a grant
+  naming exec refuses as an unknown tool).
 - expired grant: tools disappear, in-flight scope refuses.
 - write outside granted paths refuses; junction escape refuses;
   `..` escape refuses; case-variant path is still caught.
@@ -904,20 +931,20 @@ the gate is the product; tests target it first.
 ## 12. open oz calls
 
 - name: `local-agent` is a placeholder. rename freely.
-- grant ttl default (30m proposed) and hard maximum.
-- allow roots default: whole profile minus denylist, or a short
-  explicit list oz extends as needed? (tacitus leans explicit list:
-  downloads, documents, desktop, project dirs — R mode reading the
-  whole profile is broader than the use case needs.)
-- service account: run as oz (simple, full profile access, larger
-  blast radius if the agent itself is compromised) vs a dedicated
-  account with granted read access to the allow roots (more setup,
-  real containment). tacitus leans dedicated account.
-- exec in v1 of phase 2, or file tools only until the gate has a
-  track record? (tacitus leans file tools first in 2a, exec as its
-  own later cut: exec is C+U+D with arbitrary argv, the widest
-  surface, and the gate should have a drill behind it before it
-  exists.)
+- grant ttl default and hard maximum: resolved for 2a at 30m
+  default / 60m hard max, both config fields
+  (`grant_default_ttl_seconds`, `grant_max_ttl_seconds`), caps
+  enforced agent-side. oz can re-rule the numbers any time.
+- allow roots default: resolved in the phase 1 build — explicit
+  short list (downloads, documents, desktop), not the whole
+  profile. grant path scopes must sit inside an allow root and
+  never name the whole profile.
+- service account: resolved in the phase 1 build — dedicated
+  `NT SERVICE\local-agent` virtual account, modify on allow roots
+  from phase 2a (write tools act there under grant), read-only
+  config, modify on the config dir for audit/trash.
+- exec: resolved Dec 15, 2026 — file tools first in 2a, exec as
+  its own later cut after the gate has a live drill behind it.
 - phone approval origin: `approve.casuconsulto.click` proposed.
   the origin is part of the passkey binding, so it is chosen once
   and kept; renaming it later means re-enrolling every key.

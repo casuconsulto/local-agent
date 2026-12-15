@@ -5,18 +5,22 @@ lets tacitus inspect it — read-only by default, with create/update/
 delete tools exposed only under short-lived, path-scoped grants that
 oz issues locally. the agent cannot escalate itself.
 
-spec: [SPEC.md](SPEC.md) (v0, Dec 14, 2026). phase 0 is ssh bootstrap
-over tailscale; phase 1 is the read-only agent; grants and C_UD come
-in phase 2.
+spec: [SPEC.md](SPEC.md) (v0, Dec 14, 2026, amended since). phase 0 is
+ssh bootstrap over tailscale; phase 1 is the read-only agent (installed
+and proven live on the Lenovo Dec 15, 2026); phase 2a adds grants and
+C/U/D file tools with local issuance; phone approval is phase 2b.
 
 ## status
 
-phase 1 (R-only) is built and tested on the vm. it is **not installed
-anywhere yet**: the Lenovo's disk cleanup comes first (spec section 1),
-and install is oz's step, below. this build contains no C/U/D, grant,
-or exec code paths at all — the write surface does not exist, which is
-stronger than disabled. `tools/list` returns exactly the 9 read tools,
-and calling a write tool by name refuses and audits.
+phase 1 (R-only) is installed and proven live on the Lenovo. phase 2a
+(grants + C/U/D file tools, local issuance) is built and tested on the
+vm — 24 tests including the spec section 11 gate subset, plus a linux
+end-to-end smoke through the real binary and cli. the live drill on
+the Lenovo (upgrade install, oz-issued grant, scratch-dir delete,
+expiry, audit arc) is still owed; nothing here claims it. exec and
+screenshot do not exist in this build. in R mode `tools/list` returns
+exactly the 9 read tools, and calling a write tool by name refuses and
+audits.
 
 ## how it fits together
 
@@ -29,11 +33,12 @@ tailscale serve (on the Lenovo, tailnet-only, trusted cert)
   v
 local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
   +-- mcp streamable-http: initialize, tools/list, tools/call
+  +-- grant state (memory only) + loopback admin channel (grant cli)
   +-- path policy: allow roots + denylist, canonicalization first
   +-- hash-chained audit jsonl; unwritable audit = refusal
 ```
 
-## tools (all R, always exposed)
+## tools
 
 | tool | what |
 |---|---|
@@ -51,7 +56,42 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 fixed-argv diagnostics. no caller-supplied argv, no shell, ever, in
 this build. `disk_suspects` reports sizes only for its fixed catalog
 of cache/model/temp locations, some outside the allow roots; contents
-are never read through it and the denylist still binds.
+are never read through it and the denylist still binds. profile-relative
+suspects resolve against `profile_root` in config (oz's profile), not
+the service account's.
+
+### C/U/D — only under a live grant
+
+| verb | tools |
+|---|---|
+| C | `file_create` (create-only), `dir_create` |
+| U | `file_write` (atomic, timestamped backup unless grant says otherwise), `file_move`, `file_copy` |
+| D | `file_delete`, `dir_delete` (trash by default; hard delete and recursive need explicit grant flags) |
+
+every mutation requires `confirm=true` and a non-empty `reason`,
+enforced server-side, and lands in the audit log twice (started, then
+outcome) with the grant id. if the pre-mutation audit entry cannot be
+written, the mutation does not happen.
+
+## grants
+
+```
+local-agent grant --verbs UD --path C:\Users\oz\Downloads --ttl 30m --reason "disk cleanup"
+local-agent grants
+local-agent revoke <grant-id>
+local-agent revoke-all
+```
+
+grants name verbs separately, path scopes inside the allow roots,
+optional tool narrowing, expiry (30m default, 60m hard max, both
+config), and a reason. they live in memory only: expiry, revocation,
+and service restart all return the agent to R and remove the tools
+from `tools/list`. issuance talks to a loopback admin channel
+(`admin_port`, default port+1, never routed by tailscale serve)
+authenticated by an admin token file in the config dir — on windows
+that means an elevated powershell, because the config dir acl is
+SYSTEM/Administrators/service only. there is no MCP tool that issues,
+extends, or widens a grant.
 
 ## security model, briefly
 
@@ -69,9 +109,16 @@ are never read through it and the denylist still binds.
   fails, the result is withheld. `local-agent audit verify` checks
   the chain; a corrupt chain at startup refuses to serve.
 - loopback bind only. the lan, the internet, and other tailnet nodes
-  cannot reach it except through `tailscale serve` https + token.
-- kill switch is local: stop the service, turn serve off, rotate the
-  token — none of it needs tacitus or the network.
+  cannot reach it except through `tailscale serve` https + token. the
+  admin channel is a separate loopback port serve never proxies.
+- grant caps bind every issuer: ttl at/under the hard max, paths inside
+  allow roots, never the config/audit tree, a denylisted tree, or the
+  whole profile; verbs/tools from the known set (exec/screenshot grants
+  refuse as unknown in 2a). the canonical grant encoding is fixture-
+  tested — it is what phase 2b phone approval will sign.
+- kill switch is local: `local-agent revoke-all`, stop the service,
+  turn serve off, rotate the token — none of it needs tacitus or the
+  network.
 
 ## build
 
@@ -89,6 +136,9 @@ go vet ./... && go test ./...
 ./local-agent token generate --config ./config.json --allow-root ~/Downloads
 ./local-agent serve --config ./config.json
 curl http://127.0.0.1:47832/healthz
+./local-agent grant --config ./config.json --verbs D --path ~/Downloads --ttl 5m --reason "drill"
+./local-agent grants --config ./config.json
+./local-agent revoke-all --config ./config.json
 ./local-agent audit verify --config ./config.json
 ```
 
@@ -111,7 +161,14 @@ json, unknown fields refuse. defaults in parentheses:
 | `max_dir_entries` (500) | `dir_list` page cap |
 | `max_request_bytes` (64 KiB) | http request cap |
 | `rate_limit_per_minute` (120) | global token bucket |
-| `command_lines_enabled` (false) | reserved; phase 1 never returns command lines |
+| `command_lines_enabled` (false) | reserved; command lines are never returned |
+| `profile_root` | oz's user profile; diagnose suspects + grant caps resolve against it |
+| `admin_port` (port+1) | loopback grant-issuance channel; never serve-routed |
+| `grant_default_ttl_seconds` (1800) | default grant lifetime |
+| `grant_max_ttl_seconds` (3600) | hard grant lifetime cap |
+| `max_write_bytes` (1 MiB) | per create/write text cap |
+| `max_copy_bytes` (256 MiB) | per file_copy cap |
+| `trash_dir` (`<config dir>/trash`) | where D-verb deletes land by default |
 
 default allow roots at token generation: `Downloads`, `Documents`,
 `Desktop` under the user profile (the explicit short list from spec
@@ -148,13 +205,26 @@ prerequisite: gigabytes free, not megabytes. then, in order:
    `diagnose disk_suspects`, an unauthenticated request 401s, a
    denylist read refuses, `audit verify` passes.
 
+upgrade: re-run `install.ps1` elevated with the new exe beside it. it
+stops the service, replaces the exe, records `profile_root`, widens
+allow-root acls to modify, and restarts — config, token, and audit are
+preserved, and live grants die with the restart (by design).
+
 token rotation: `local-agent.exe token rotate --config
 %ProgramData%\local-agent\config.json`, restart the service,
 re-register in the vault. uninstall: stop + delete the service,
 `tailscale serve --https=443 off`; audit and trash stay unless oz
 purges them.
 
-## known limits of phase 1
+## known limits
+
+- phase 2a live drill on the Lenovo is owed (upgrade install, grant,
+  scratch delete, expiry, audit). windows-specific proof outstanding:
+  admin token file acl behavior, junction escapes on ntfs, service
+  account modify on allow roots.
+- write tools are text-only (utf-8, no nul); binary create/write is not
+  a surface. `file_move` refuses cross-volume rather than silently
+  becoming copy+delete.
 
 - windows service-account containment cuts both ways: the virtual
   account reads only what install granted, so `disk_suspects`
@@ -165,6 +235,6 @@ purges them.
   verification is O(n) at startup and on demand.
 - `process_list` cpu/start data is best-effort per os; command lines
   are never returned in this build.
-- no tray, no grants, no writes: phase 2/3 per spec. if tacitus
-  needs a write before then, it asks oz, and oz does it or issues
-  phase-0 ssh access explicitly.
+- no tray (phase 3), no phone approval yet (phase 2b), no exec or
+  screenshot (later cuts). if tacitus needs a write, it asks oz, and oz
+  issues a grant locally or does it himself.
