@@ -74,6 +74,15 @@ import (
 //	       whatever page-side route slice 2 designs; agent DELETEs
 //	       {base}/local-agent/relay/v1/revocations/{id} after
 //	       processing each one.
+//	POST   {base}/local-agent/relay/v1/push/code
+//	       body: {code_hash, expires_at} — registers a one-time
+//	       push-subscribe code hash (phase 2b.1, notify.go). the page
+//	       presents the code itself to the relay (page-side route,
+//	       relay's design: rate-limit, single use, expire at
+//	       expires_at) and subscribes there. the subscription never
+//	       reaches the agent; the relay sends web push on proposal.
+//	DELETE {base}/local-agent/relay/v1/push/subscriptions
+//	       revoke every push subscription for this node.
 //
 // if the relay is unreachable or unconfigured (no relay_key), proposals
 // still work locally: status stays pending until expiry, the failure is

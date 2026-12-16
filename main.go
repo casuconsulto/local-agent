@@ -76,6 +76,8 @@ usage:
   local-agent approve list [--config path]
   local-agent approve revoke [--config path] <key-name>
   local-agent approve submit --file <signed-message.json> [--config path]
+  local-agent approve notify-code [--config path]
+  local-agent approve notify-revoke [--config path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
 
@@ -480,7 +482,7 @@ func cmdConfig(args []string) error {
 
 func cmdApprove(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: local-agent approve enroll|list|revoke|submit ...")
+		return errors.New("usage: local-agent approve enroll|list|revoke|submit|notify-code|notify-revoke ...")
 	}
 	switch args[0] {
 	case "enroll":
@@ -491,8 +493,12 @@ func cmdApprove(args []string) error {
 		return cmdApproveRevoke(args[1:])
 	case "submit":
 		return cmdApproveSubmit(args[1:])
+	case "notify-code":
+		return cmdApproveNotifyCode(args[1:])
+	case "notify-revoke":
+		return cmdApproveNotifyRevoke(args[1:])
 	}
-	return fmt.Errorf("unknown approve subcommand %q (want enroll, list, revoke, submit)", args[0])
+	return fmt.Errorf("unknown approve subcommand %q (want enroll, list, revoke, submit, notify-code, notify-revoke)", args[0])
 }
 
 func cmdApproveEnroll(args []string) error {
@@ -664,5 +670,55 @@ func cmdApproveSubmit(args []string) error {
 	}
 	out, _ := json.MarshalIndent(resp.Result, "", "  ")
 	fmt.Println(string(out))
+	return nil
+}
+
+// cmdApproveNotifyCode mints the one-time push-subscribe code (phase
+// 2b.1). the agent registers only the code's hash with the relay; if
+// the relay cannot be reached the admin channel returns an error and
+// no code is printed, because an unregistered code is not valid.
+func cmdApproveNotifyCode(args []string) error {
+	fs := flag.NewFlagSet("approve notify-code", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "approve_notify_code"})
+	if err != nil {
+		return err
+	}
+	info := resp.Notify
+	fmt.Printf("push subscribe code (one-time, expires %s): %s\n\n", info.ExpiresAt, info.Code)
+	fmt.Printf("1. on your phone, open: %s\n", info.ApprovalURL)
+	fmt.Println("   or scan:")
+	if err := printQRCode(os.Stdout, info.ApprovalURL); err != nil {
+		fmt.Println("   (qr unavailable:", err, ")")
+	}
+	fmt.Println("2. enter the code when the page prompts for it.")
+	fmt.Println("3. allow notifications; proposals will buzz this phone.")
+	fmt.Println("the code only subscribes this phone to proposal notifications.")
+	fmt.Println("it cannot approve anything. revoke subscriptions any time:")
+	fmt.Println("  local-agent approve notify-revoke")
+	return nil
+}
+
+func cmdApproveNotifyRevoke(args []string) error {
+	fs := flag.NewFlagSet("approve notify-revoke", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	if _, err := adminCall(cfg, adminRequest{Op: "approve_notify_revoke"}); err != nil {
+		return err
+	}
+	fmt.Println("all push subscriptions revoked at the relay; proposals will not buzz any phone")
 	return nil
 }

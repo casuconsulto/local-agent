@@ -271,3 +271,121 @@ func TestConfirmPrompt(t *testing.T) {
 		t.Fatalf("re-prompt output missing guidance: %q", out.String())
 	}
 }
+
+// push notify codes: hash-only registration, 10m expiry, audit, and
+// fail-closed when the relay is down or unconfigured.
+func TestNotifyCodeAndRevoke(t *testing.T) {
+	fake := newFakeRelay()
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+	rig := newRelayRig(t, srv.URL)
+
+	before := time.Now()
+	info, err := rig.agent.notifyCode()
+	if err != nil {
+		t.Fatalf("notifyCode: %v", err)
+	}
+	if len(normalizeEnrollCode(info.Code)) != 10 {
+		t.Fatalf("notify code %q: want enrollment shape (10 chars + dash)", info.Code)
+	}
+	if info.ApprovalURL != "https://approve.casuconsulto.click/?notify=1" {
+		t.Fatalf("notify url = %q", info.ApprovalURL)
+	}
+	expiry, err := time.Parse(time.RFC3339, info.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expiry.Before(before.Add(notifyCodeExpiry-time.Minute)) || expiry.After(time.Now().Add(notifyCodeExpiry+time.Minute)) {
+		t.Fatalf("notify expiry %s, want ~10m out", info.ExpiresAt)
+	}
+	fake.mu.Lock()
+	hash, relayExpiry, posts := fake.pushCodeHash, fake.pushCodeExpiry, fake.pushCodePosts
+	auth := fake.authHeaders[len(fake.authHeaders)-1]
+	fake.mu.Unlock()
+	if posts != 1 || relayExpiry != info.ExpiresAt {
+		t.Fatalf("relay push/code posts=%d expiry=%q, want 1/%q", posts, relayExpiry, info.ExpiresAt)
+	}
+	if hash != enrollCodeHash(normalizeEnrollCode(info.Code)) {
+		t.Fatal("relay got something other than the code hash")
+	}
+	if hash == info.Code || strings.Contains(hash, normalizeEnrollCode(info.Code)) {
+		t.Fatal("relay payload leaks the code")
+	}
+	if auth != "Bearer relay_testkey" {
+		t.Fatalf("push/code auth header %q", auth)
+	}
+	if !hasAuditEvent(auditEvents(t, rig), "push_notify_code_issued") {
+		t.Fatal("notify code issuance not audited")
+	}
+	for _, e := range auditEvents(t, rig) {
+		if strings.Contains(e.Reason, info.Code) {
+			t.Fatal("notify code leaked into audit")
+		}
+	}
+
+	if err := rig.agent.notifyRevoke(); err != nil {
+		t.Fatalf("notifyRevoke: %v", err)
+	}
+	fake.mu.Lock()
+	revokes := fake.pushRevokes
+	fake.mu.Unlock()
+	if revokes != 1 {
+		t.Fatalf("push revokes = %d, want 1", revokes)
+	}
+	if !hasAuditEvent(auditEvents(t, rig), "push_notify_revoked") {
+		t.Fatal("notify revoke not audited")
+	}
+
+	// admin dispatch reaches both ops (the cli path)
+	srvAdmin := &adminServer{agent: rig.agent}
+	if resp := srvAdmin.dispatch(adminRequest{Op: "approve_notify_code"}); !resp.OK || resp.Notify == nil || resp.Notify.Code == "" {
+		t.Fatalf("admin notify_code: %+v", resp)
+	}
+	if resp := srvAdmin.dispatch(adminRequest{Op: "approve_notify_revoke"}); !resp.OK {
+		t.Fatalf("admin notify_revoke: %+v", resp)
+	}
+}
+
+func TestNotifyFailsClosed(t *testing.T) {
+	// relay refusing (500): no code shown, error says not valid
+	fake := newFakeRelay()
+	fake.pushStatus = 500
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+	rig := newRelayRig(t, srv.URL)
+	info, err := rig.agent.notifyCode()
+	if err == nil || info != nil {
+		t.Fatalf("notifyCode with relay 500: info=%v err=%v, want nil/error", info, err)
+	}
+	if !strings.Contains(err.Error(), "not valid") {
+		t.Fatalf("error does not say code is not valid: %v", err)
+	}
+	if err := rig.agent.notifyRevoke(); err == nil || !strings.Contains(err.Error(), "NOT revoked") {
+		t.Fatalf("notifyRevoke with relay 500: %v", err)
+	}
+	if !hasAuditEvent(auditEvents(t, rig), "push_notify_code_failed") ||
+		!hasAuditEvent(auditEvents(t, rig), "push_notify_revoke_failed") {
+		t.Fatal("notify failures not audited")
+	}
+
+	// relay unreachable
+	down := newRelayRig(t, "http://127.0.0.1:1")
+	if info, err := down.agent.notifyCode(); err == nil || info != nil {
+		t.Fatalf("notifyCode relay down: info=%v err=%v", info, err)
+	}
+	if err := down.agent.notifyRevoke(); err == nil {
+		t.Fatal("notifyRevoke relay down accepted")
+	}
+
+	// relay unconfigured (no relay key): no code, explicit error
+	bare := newTestRig(t)
+	if bare.agent.relay != nil {
+		t.Fatal("test rig unexpectedly has a relay")
+	}
+	if info, err := bare.agent.notifyCode(); err == nil || info != nil {
+		t.Fatalf("notifyCode unconfigured: info=%v err=%v", info, err)
+	}
+	if err := bare.agent.notifyRevoke(); err == nil {
+		t.Fatal("notifyRevoke unconfigured accepted")
+	}
+}

@@ -56,6 +56,7 @@ type adminResponse struct {
 	Revoked    []string          `json:"revoked,omitempty"`
 	Enrollment *enrollmentInfo   `json:"enrollment,omitempty"`
 	Approvers  []approverSummary `json:"approvers,omitempty"`
+	Notify     *notifyInfo       `json:"notify,omitempty"`
 	Result     map[string]any    `json:"result,omitempty"`
 }
 
@@ -260,6 +261,17 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 			return adminResponse{Error: err.Error()}
 		}
 		return adminResponse{OK: true, Result: result}
+	case "approve_notify_code":
+		info, err := a.notifyCode()
+		if err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, Notify: info}
+	case "approve_notify_revoke":
+		if err := a.notifyRevoke(); err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true}
 	}
 	return adminResponse{Error: fmt.Sprintf("unknown admin op %q", req.Op)}
 }

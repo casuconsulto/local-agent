@@ -721,6 +721,24 @@ func (f *fakeRelay) handler() http.Handler {
 			f.deletes++
 			delete(f.enrollResp, parts[1])
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && path == "/push/code":
+			if f.pushStatus != 0 {
+				w.WriteHeader(f.pushStatus)
+				return
+			}
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			f.pushCodeHash, _ = body["code_hash"].(string)
+			f.pushCodeExpiry, _ = body["expires_at"].(string)
+			f.pushCodePosts++
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodDelete && path == "/push/subscriptions":
+			if f.pushStatus != 0 {
+				w.WriteHeader(f.pushStatus)
+				return
+			}
+			f.pushRevokes++
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && path == "/revocations":
 			f.gets++
 			json.NewEncoder(w).Encode(map[string]any{"revocations": f.revocations})
