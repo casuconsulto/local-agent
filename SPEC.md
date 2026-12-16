@@ -749,14 +749,20 @@ flow: tacitus asks oz in chat first (version, changelog, why), then
 changelog, optional rollback flag. the agent validates caps,
 canonicalizes, stores as the single pending request (a grant
 proposal and an update proposal can never be pending at once),
-audits, posts to the relay like a grant proposal (kind `update`,
+audits, posts to the relay like a grant proposal (kind `update` at the top
+level and `proposal.kind: "update"` inside the proposal object,
+which the relay cross-checks; grant proposals carry
+`proposal.kind: "grant"`),
 canonical bytes/hash, nonce, challenge, approval url, and the
 summary fields version/url/hashes/changelog/current_version/
 rollback for the page card; re-post healing covers it; web push is
 the relay slice's). oz approves or denies on the phone. denial is
 the existing signed denial referencing the request id — same
 canonical bytes, same cooldown ladder. approval is a signed
-message of kind `update` carrying the exact update object; there
+message of kind `approval` carrying the exact update object in an
+`update` field — symmetric with a grant approval's `proposal`
+field; the canonical `action: "update"` inside the signed bytes is
+the authority, the field is its echo. there
 is no narrowing for updates (a different version or hash is a
 different proposal, not an edit), so every signed field must equal
 the pending proposal exactly, caps re-validate agent-side, and only
@@ -882,7 +888,7 @@ nothing here is live.
 
 break-glass, in order: the signed message can travel by hand —
 `approve submit --file` (admin channel, identical verification)
-accepts kind `update`, so a dead relay does not strand an approved
+accepts an update approval, so a dead relay does not strand an approved
 update oz carries himself. if a swap ever bricks the service, the
 previous binary is at `updates/previous-<version>.exe` and
 `local-agent.exe.old-<version>` beside the exe; elevated copy back
@@ -1315,7 +1321,8 @@ be written, mutations refuse (principle 6).
   upgrade install follow.
 - **phase 2b.2 — signed self-update.** oz approved Dec 16, 2026.
   agent slice: `update_propose` (R 11 -> 12), unified
-  `grant_status`, kind `update` signed messages, hard caps (pinned
+  `grant_status`, update approvals (kind `approval` + `update`
+  object), hard caps (pinned
   github release url, version monotonicity with explicit rollback
   flag, hash pins), download/verify/safe-extract, rename swap +
   detached helper + health-window rollback, boot-ok audit marker,
