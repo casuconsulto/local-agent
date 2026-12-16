@@ -353,9 +353,12 @@ func TestDenialAndCooldown(t *testing.T) {
 	if _, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "again"}); err == nil {
 		t.Fatal("proposal inside denial cooldown accepted")
 	}
-	// after cooldown, proposals work again
+	// after cooldown, proposals work again (first signed denial: 60s rung)
+	if result["cooldown_seconds"] != int64(60) {
+		t.Fatalf("first denial cooldown_seconds = %v, want 60", result["cooldown_seconds"])
+	}
 	base := time.Now()
-	rig.agent.approve.now = func() time.Time { return base.Add(denialCooldown + time.Minute) }
+	rig.agent.approve.now = func() time.Time { return base.Add(denialCooldownFor(1) + time.Minute) }
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "later"})
 	// clock stays advanced past the cooldown for the rest of the test

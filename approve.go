@@ -28,8 +28,11 @@ import (
 //     the nonce burns on approve, deny, and garbage alike (a message
 //     addressed to the pending request consumes it whatever it contains),
 //     so a replayed or scope-edited assertion is worthless.
-//   - 15-minute cooldown after a signed denial; proposals rate-limited.
-//     approval fatigue cannot be farmed by repetition.
+//   - denial cooldown ladder after a signed denial (60s, then 5m, then
+//     15m cap on repeated signed denials inside an hour; phase 2b.1);
+//     proposals rate-limited. approval fatigue cannot be farmed by
+//     repetition, and one fat-fingered no does not lock tacitus out
+//     for a quarter hour.
 //   - hard caps bind the signature: a validly signed out-of-policy scope
 //     still refuses, because caps re-validate the signed scope agent-side.
 //   - narrowing only: the signed scope must be a strict subset of the
@@ -54,7 +57,6 @@ import (
 
 const (
 	proposalExpiry     = 5 * time.Minute
-	denialCooldown     = 15 * time.Minute
 	enrollmentExpiry   = 5 * time.Minute
 	revokeFreshness    = 5 * time.Minute
 	proposalRateMax    = 5 // stored proposals per hour
@@ -62,6 +64,35 @@ const (
 	proposalMinGap     = 20 * time.Second
 	enrollMaxAttempts  = 5
 )
+
+// denial cooldown ladder (phase 2b.1, spec section 4): the first signed
+// denial in a rolling hour cools proposals down for 60s — long enough
+// that tacitus cannot immediately re-ask, short enough that one no (or
+// one fat finger) is not a 15-minute lockout. repeated signed denials
+// inside the window escalate 5m, then 15m, and cap there. silence
+// (proposal expiry) and garbage/forged denials never touch the ladder:
+// only oz's verified no counts. a successful approval resets it, and
+// denials older than the window fall off, so a fresh no an hour later
+// starts at 60s again.
+var denialCooldownLadder = []time.Duration{
+	60 * time.Second,
+	5 * time.Minute,
+	15 * time.Minute, // cap: 4th and later denials in the window stay here
+}
+
+const denialLadderWindow = time.Hour
+
+// denialCooldownFor returns the cooldown for the nth signed denial
+// inside the window (n >= 1).
+func denialCooldownFor(n int) time.Duration {
+	if n < 1 {
+		n = 1
+	}
+	if n > len(denialCooldownLadder) {
+		n = len(denialCooldownLadder)
+	}
+	return denialCooldownLadder[n-1]
+}
 
 // canonical action encodings: sorted keys, every field explicit, same
 // discipline as grant canonicalBytes. the action field is the domain
@@ -222,6 +253,7 @@ type approveState struct {
 	pending       *pendingProposal
 	outcome       *proposalOutcome
 	cooldownUntil time.Time
+	denialTimes   []time.Time // signed denials inside denialLadderWindow
 	proposeTimes  []time.Time
 	enrollment    *enrollmentSession
 	approvers     []*approver
@@ -594,7 +626,16 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 		requestID: p.requestID, status: "denied", denialText: text,
 		keyName: ap.Name, canonicalHash: p.grant.canonicalHash(), at: now,
 	}
-	s.cooldownUntil = now.Add(denialCooldown)
+	// ladder: count this signed denial against the rolling window.
+	kept := s.denialTimes[:0]
+	for _, t := range s.denialTimes {
+		if now.Sub(t) < denialLadderWindow {
+			kept = append(kept, t)
+		}
+	}
+	s.denialTimes = append(kept, now)
+	cooldown := denialCooldownFor(len(s.denialTimes))
+	s.cooldownUntil = now.Add(cooldown)
 	a.audit.append(auditEntry{
 		Event: "proposal_denied", Caller: "oz-phone-passkey", Result: "ok",
 		Reason: "oz denied proposal: " + p.grant.Reason,
@@ -602,9 +643,13 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 			"source": source, "request_id": p.requestID, "key_name": ap.Name,
 			"canonical_hash": p.grant.canonicalHash(), "assertion_hash": assertionHash(*msg.Assertion),
 			"denial_text": text, "cooldown_until": s.cooldownUntil.UTC().Format(time.RFC3339),
+			"cooldown_seconds": int64(cooldown.Seconds()), "denials_in_window": len(s.denialTimes),
 		},
 	})
-	return map[string]any{"status": "denied", "request_id": p.requestID, "denial_text": text, "key_name": ap.Name}, nil
+	return map[string]any{
+		"status": "denied", "request_id": p.requestID, "denial_text": text, "key_name": ap.Name,
+		"cooldown_until": s.cooldownUntil.UTC().Format(time.RFC3339), "cooldown_seconds": int64(cooldown.Seconds()),
+	}, nil
 }
 
 // subsetViolations reports every way signed scope exceeds the pending
@@ -743,6 +788,10 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 		a.grants.revoke(validated.ID)
 		return burn("refused", errors.New("audit log unwritable; grant refused (fail closed)"))
 	}
+	// a successful approval resets the denial ladder: oz saying yes is
+	// the clearest signal the earlier noes are not a pattern to punish.
+	s.denialTimes = nil
+	s.cooldownUntil = time.Time{}
 	s.outcome = &proposalOutcome{
 		requestID: p.requestID, status: "approved", grantID: validated.ID,
 		keyName: ap.Name, canonicalHash: validated.canonicalHash(), at: now,
