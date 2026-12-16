@@ -193,9 +193,18 @@ func canonicalVerbs(in []string) []string {
 	return out
 }
 
+// jsonString encodes a string for canonical bytes. HTML escaping is
+// OFF: encoding/json's default \u003c-style escapes for <, >, & do not
+// exist in the approval page's JSON.stringify, and canonical bytes must
+// be identical across agent and page or approvals fail. U+2028/U+2029
+// are refused in reasons/denial text at validation time for the same
+// reason (go escapes them, JS does not).
 func jsonString(s string) string {
-	data, _ := json.Marshal(s)
-	return string(data)
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.Encode(s)
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func jsonStringArray(items []string) string {
@@ -212,13 +221,20 @@ func jsonStringArray(items []string) string {
 // sorted/deduped, times utc rfc3339. this is what phase 2b signs and
 // what the audit hash records in 2a.
 func (g *grant) canonicalBytes() []byte {
+	return g.canonicalBytesFor(runtime.GOOS == "windows")
+}
+
+// canonicalBytesFor is canonicalBytes with explicit path-normalization
+// semantics, so windows fixtures pin the exact bytes on any os (the
+// approval page always implements the windows form).
+func (g *grant) canonicalBytesFor(windows bool) []byte {
 	paths := make([]string, len(g.Paths))
 	for i, p := range g.Paths {
-		paths[i] = canonicalPathString(p)
+		paths[i] = normalizeCanonicalPath(p, windows)
 	}
 	recursive := make([]string, len(g.RecursivePaths))
 	for i, p := range g.RecursivePaths {
-		recursive[i] = canonicalPathString(p)
+		recursive[i] = normalizeCanonicalPath(p, windows)
 	}
 	var b strings.Builder
 	b.WriteString("{")
@@ -275,6 +291,9 @@ func (c *grantCaps) validateAndBuild(req grantRequest, issuedBy string, now time
 	}
 	if len(reason) > 512 {
 		return nil, errors.New("grant reason is too long (max 512)")
+	}
+	if strings.ContainsAny(reason, "\u2028\u2029") {
+		return nil, errors.New("grant reason contains U+2028/U+2029, which canonical encoding cannot represent identically across agent and approval page")
 	}
 	if len(req.URLs) > 0 || req.Headful {
 		return nil, errors.New("urls/headful grants are screenshot scope (phase 2.5), not issuable in phase 2a")

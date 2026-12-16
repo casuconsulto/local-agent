@@ -577,6 +577,9 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 	if len(text) > 512 {
 		return burn("refused", errors.New("denial text too long (max 512)"))
 	}
+	if strings.ContainsAny(text, "\u2028\u2029") {
+		return burn("refused", errors.New("denial text contains U+2028/U+2029, which canonical encoding cannot represent identically across agent and approval page"))
+	}
 	canonical := denialCanonicalBytes(p.requestID, a.cfg.NodeName, text)
 	challenge := challengeFor(canonical, p.nonce, a.cfg.NodeName)
 	count, err := verifyAssertion(ap.Key, *msg.Assertion, challenge)
