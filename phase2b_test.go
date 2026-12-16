@@ -128,6 +128,12 @@ func TestProposalLifecycle(t *testing.T) {
 	if structured["canonical_hash"] == "" || structured["status"] != "pending" {
 		t.Fatalf("proposal view: %v", structured)
 	}
+	// the page re-canonicalizes from this declaration; it must match
+	// the form canonicalBytes actually used on this os (slice 3 proof:
+	// page assuming windows made linux proposals unrenderable).
+	if structured["path_normalization"] != pathNormalization() {
+		t.Fatalf("path_normalization = %v, want %s", structured["path_normalization"], pathNormalization())
+	}
 	// proposal alone exposes no write tools
 	if names := rig.toolNames(t); len(names) != 11 || names["file_delete"] {
 		t.Fatalf("proposal exposed tools: %v", names)

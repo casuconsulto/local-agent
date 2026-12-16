@@ -166,6 +166,19 @@ func canonicalPathString(p string) string {
 	return normalizeCanonicalPath(p, runtime.GOOS == "windows")
 }
 
+// pathNormalization names the canonical path form this agent's bytes
+// use, declared in the relay proposal payload so the approval page
+// re-canonicalizes identically instead of assuming windows. guessing
+// wrong fails closed (page refuses to render), which is how the slice
+// 3 integration proof found it: a linux agent's mixed-case paths
+// lowercased page-side never matched the agent's bytes.
+func pathNormalization() string {
+	if runtime.GOOS == "windows" {
+		return "windows"
+	}
+	return "posix"
+}
+
 func sortedDedup(in []string) []string {
 	seen := map[string]bool{}
 	out := []string{}

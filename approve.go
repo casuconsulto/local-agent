@@ -379,18 +379,19 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
 	canonical := p.grant.canonicalBytes()
 	return map[string]any{
-		"status":           "pending",
-		"request_id":       p.requestID,
-		"node_id":          a.cfg.NodeName,
-		"proposal":         p.grant,
-		"canonical_bytes":  string(canonical),
-		"canonical_hash":   p.grant.canonicalHash(),
-		"nonce_b64url":     b64urlEncode(p.nonce),
-		"challenge_b64url": b64urlEncode(challengeFor(canonical, p.nonce, a.cfg.NodeName)),
-		"expires_at":       p.expiresAt.UTC().Format(time.RFC3339),
-		"approval_url":     approvalOrigin + "/?request=" + p.requestID,
-		"rp_id":            approvalRPID,
-		"origin":           approvalOrigin,
+		"status":             "pending",
+		"request_id":         p.requestID,
+		"node_id":            a.cfg.NodeName,
+		"proposal":           p.grant,
+		"canonical_bytes":    string(canonical),
+		"canonical_hash":     p.grant.canonicalHash(),
+		"nonce_b64url":       b64urlEncode(p.nonce),
+		"challenge_b64url":   b64urlEncode(challengeFor(canonical, p.nonce, a.cfg.NodeName)),
+		"expires_at":         p.expiresAt.UTC().Format(time.RFC3339),
+		"approval_url":       approvalOrigin + "/?request=" + p.requestID,
+		"rp_id":              approvalRPID,
+		"origin":             approvalOrigin,
+		"path_normalization": pathNormalization(),
 	}
 }
 
