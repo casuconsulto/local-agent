@@ -42,10 +42,13 @@ var writeToolVerbs = map[string]string{
 	"dir_delete":  "D",
 }
 
+// always-exposed non-write tools: the 9 reads plus grant_propose/
+// grant_status (phase 2b; a proposal exposes and issues nothing).
 var readToolNames = map[string]bool{
 	"health": true, "system_info": true, "disk_usage": true,
 	"dir_list": true, "file_read": true, "file_stat": true,
 	"process_list": true, "service_list": true, "diagnose": true,
+	"grant_propose": true, "grant_status": true,
 }
 
 // grant is one issued write exposure. paths are canonical filesystem
@@ -256,7 +259,7 @@ type grantCaps struct {
 
 var knownIssuers = map[string]bool{
 	"oz-local-cli":     true,
-	"oz-phone-passkey": true, // phase 2b; accepted shape, no verifier yet
+	"oz-phone-passkey": true, // phase 2b: issued only after passkey signature verifies (approve.go)
 }
 
 // validateAndBuild checks a request against the hard caps and returns the

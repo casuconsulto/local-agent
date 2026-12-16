@@ -39,17 +39,24 @@ import (
 
 type adminRequest struct {
 	Token string        `json:"token"`
-	Op    string        `json:"op"` // ping | issue | list | revoke | revoke_all
+	Op    string        `json:"op"` // ping | issue | list | revoke | revoke_all | approve_*
 	Grant *grantRequest `json:"grant,omitempty"`
 	ID    string        `json:"id,omitempty"`
+	// phase 2b approve ops: enroll ceremony, approver list/revoke, and
+	// signed-message submission (paste fallback; relay is primary).
+	Name    string         `json:"name,omitempty"`
+	Message *signedMessage `json:"message,omitempty"`
 }
 
 type adminResponse struct {
-	OK      bool     `json:"ok"`
-	Error   string   `json:"error,omitempty"`
-	Grant   *grant   `json:"grant,omitempty"`
-	Grants  []*grant `json:"grants,omitempty"`
-	Revoked []string `json:"revoked,omitempty"`
+	OK         bool              `json:"ok"`
+	Error      string            `json:"error,omitempty"`
+	Grant      *grant            `json:"grant,omitempty"`
+	Grants     []*grant          `json:"grants,omitempty"`
+	Revoked    []string          `json:"revoked,omitempty"`
+	Enrollment *enrollmentInfo   `json:"enrollment,omitempty"`
+	Approvers  []approverSummary `json:"approvers,omitempty"`
+	Result     map[string]any    `json:"result,omitempty"`
 }
 
 func adminTokenPath(cfg *config) string {
@@ -214,6 +221,45 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 			Args: map[string]any{"revoked": strings.Join(ids, ",")},
 		})
 		return adminResponse{OK: true, Revoked: ids}
+	case "approve_enroll_start":
+		info, err := a.startEnrollment(req.Name)
+		if err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, Enrollment: info}
+	case "approve_enroll_status":
+		// caller-driven relay cycle so the cli poll also drives pickup
+		// if the poller goroutine is not running for any reason.
+		a.pollRelayOnce()
+		return adminResponse{OK: true, Enrollment: a.enrollmentStatus()}
+	case "approve_enroll_confirm":
+		ap, err := a.confirmEnrollment()
+		if err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, Approvers: []approverSummary{{
+			Name: ap.Name, CredentialID: ap.CredentialID, Alg: ap.Key.Alg,
+			Status: ap.Status, EnrolledAt: ap.EnrolledAt, Fingerprint: ap.fingerprint(),
+		}}}
+	case "approve_enroll_cancel":
+		a.cancelEnrollment()
+		return adminResponse{OK: true}
+	case "approve_list":
+		return adminResponse{OK: true, Approvers: a.listApprovers()}
+	case "approve_revoke":
+		if err := a.revokeApprover(req.Name); err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, Revoked: []string{req.Name}}
+	case "approve_submit":
+		if req.Message == nil {
+			return adminResponse{Error: "approve_submit requires a message"}
+		}
+		result, err := a.processSignedMessage(*req.Message, "admin")
+		if err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, Result: result}
 	}
 	return adminResponse{Error: fmt.Sprintf("unknown admin op %q", req.Op)}
 }

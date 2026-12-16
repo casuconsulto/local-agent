@@ -18,8 +18,10 @@ import (
 
 // read tools are always exposed. write tools (phase 2a) appear in
 // tools/list only while a live grant covers them; in R mode the list is
-// exactly the 9 reads and calling a write tool refuses and audits.
-// exec and screenshot do not exist in this build at all.
+// exactly the 9 reads plus grant_propose/grant_status (phase 2b: a
+// proposal exposes nothing and issues nothing; only oz's passkey
+// signature over the exact scope can do that), and calling a write tool
+// refuses and audits. exec and screenshot do not exist in this build.
 
 type toolDef struct {
 	Name        string         `json:"name"`
@@ -128,22 +130,49 @@ func writeToolDefs() []toolDef {
 	}
 }
 
+// proposalToolDefs is the phase 2b phone-approval surface: always
+// exposed, not write tools, expose nothing by themselves.
+func proposalToolDefs() []toolDef {
+	strArray := func(desc string) map[string]any {
+		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+	}
+	return []toolDef{
+		{"grant_propose", "propose an exact grant scope for oz to approve, narrow, or deny from his phone with a passkey signature. exposes nothing and issues nothing; one pending request at a time, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact scope and why",
+			schema(map[string]any{
+				"verbs":           strArray("verbs to propose, subset of C U D"),
+				"paths":           strArray("absolute path scopes (existing directories inside allow roots)"),
+				"tools":           strArray("optional narrowing to named write tools"),
+				"ttl_seconds":     prop("integer", "grant lifetime seconds (default from config, hard max enforced)"),
+				"hard_delete":     prop("boolean", "propose permanent delete instead of trash (D only)"),
+				"backups":         prop("boolean", "file_write keeps timestamped backups (default true)"),
+				"recursive_paths": strArray("exact paths recursive dir_delete may remove (must match a paths entry)"),
+				"reason":          prop("string", "why this grant, shown to oz on the approval page and audited"),
+			}, "verbs", "paths", "reason")},
+		{"grant_status", "status of a grant proposal: pending, approved, denied (with oz's denial text if any), expired, refused, or unknown. omit request_id for the latest",
+			schema(map[string]any{
+				"request_id": prop("string", "request id from grant_propose (optional)"),
+			})},
+	}
+}
+
 var allowedArgs = map[string]map[string]bool{
 	"health": {}, "system_info": {},
-	"disk_usage":   {"path": true},
-	"dir_list":     {"path": true, "offset": true, "limit": true},
-	"file_read":    {"path": true, "max_bytes": true},
-	"file_stat":    {"path": true, "hash": true},
-	"process_list": {"limit": true, "name_contains": true},
-	"service_list": {"state": true, "limit": true},
-	"diagnose":     {"name": true, "days": true, "min_bytes": true, "limit": true},
-	"file_create":  {"path": true, "content": true, "confirm": true, "reason": true},
-	"dir_create":   {"path": true, "confirm": true, "reason": true},
-	"file_write":   {"path": true, "content": true, "confirm": true, "reason": true},
-	"file_move":    {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_copy":    {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_delete":  {"path": true, "hard_delete": true, "confirm": true, "reason": true},
-	"dir_delete":   {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
+	"disk_usage":    {"path": true},
+	"dir_list":      {"path": true, "offset": true, "limit": true},
+	"file_read":     {"path": true, "max_bytes": true},
+	"file_stat":     {"path": true, "hash": true},
+	"process_list":  {"limit": true, "name_contains": true},
+	"service_list":  {"state": true, "limit": true},
+	"diagnose":      {"name": true, "days": true, "min_bytes": true, "limit": true},
+	"file_create":   {"path": true, "content": true, "confirm": true, "reason": true},
+	"dir_create":    {"path": true, "confirm": true, "reason": true},
+	"file_write":    {"path": true, "content": true, "confirm": true, "reason": true},
+	"file_move":     {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_copy":     {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_delete":   {"path": true, "hard_delete": true, "confirm": true, "reason": true},
+	"dir_delete":    {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
+	"grant_propose": {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
+	"grant_status":  {"request_id": true},
 }
 
 type agent struct {
@@ -152,6 +181,8 @@ type agent struct {
 	audit   *auditLog
 	grants  *grantStore
 	caps    grantCaps
+	approve *approveState
+	relay   *relayClient // nil when relay unconfigured
 	started time.Time
 }
 
@@ -175,10 +206,13 @@ func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
 			caps.profileRoot = canon
 		}
 	}
-	return &agent{
+	a := &agent{
 		cfg: cfg, policy: policy, audit: audit,
-		grants: newGrantStore(), caps: caps, started: time.Now(),
+		grants: newGrantStore(), caps: caps, approve: newApproveState(cfg),
+		started: time.Now(),
 	}
+	a.relay = newRelayClient(a)
+	return a
 }
 
 // auditExpired records lazy grant expiries. best-effort here because the
@@ -205,10 +239,12 @@ func (a *agent) mode() string {
 	return "R"
 }
 
-// listTools is the dynamic tools/list: 9 reads always, plus exactly the
-// write tools live grants expose.
+// listTools is the dynamic tools/list: 9 reads + grant_propose/
+// grant_status always (11 in R), plus exactly the write tools live
+// grants expose.
 func (a *agent) listTools() []toolDef {
 	defs := readToolDefs()
+	defs = append(defs, proposalToolDefs()...)
 	exposed, expired := a.grants.exposedWriteTools()
 	a.auditExpired(expired)
 	for _, d := range writeToolDefs() {
@@ -262,6 +298,71 @@ func argBool(args map[string]any, key string) (bool, error) {
 	return b, nil
 }
 
+func argStringArray(args map[string]any, key string) ([]string, bool, error) {
+	v, ok := args[key]
+	if !ok {
+		return nil, false, nil
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return nil, true, fmt.Errorf("%s must be an array of strings", key)
+	}
+	if len(items) > 64 {
+		return nil, true, fmt.Errorf("%s has too many entries (max 64)", key)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || len(s) > 4096 {
+			return nil, true, fmt.Errorf("%s must be an array of strings", key)
+		}
+		out = append(out, s)
+	}
+	return out, true, nil
+}
+
+// parseProposalArgs turns grant_propose arguments into the same
+// grantRequest shape the local cli issues, so caps and canonicalization
+// are literally the same code path.
+func parseProposalArgs(args map[string]any) (grantRequest, error) {
+	var req grantRequest
+	var err error
+	if req.Verbs, _, err = argStringArray(args, "verbs"); err != nil {
+		return req, err
+	}
+	if req.Paths, _, err = argStringArray(args, "paths"); err != nil {
+		return req, err
+	}
+	if req.Tools, _, err = argStringArray(args, "tools"); err != nil {
+		return req, err
+	}
+	if req.RecursivePaths, _, err = argStringArray(args, "recursive_paths"); err != nil {
+		return req, err
+	}
+	if req.TTLSeconds, err = argInt(args, "ttl_seconds", 0, 0, 24*3600); err != nil {
+		return req, err
+	}
+	if req.HardDelete, err = argBool(args, "hard_delete"); err != nil {
+		return req, err
+	}
+	if _, present := args["backups"]; present {
+		b, err := argBool(args, "backups")
+		if err != nil {
+			return req, err
+		}
+		req.Backups = &b
+	}
+	reason, present, err := argString(args, "reason")
+	if err != nil {
+		return req, err
+	}
+	if !present || strings.TrimSpace(reason) == "" {
+		return req, errors.New("reason is required: oz reads it on the approval page")
+	}
+	req.Reason = reason
+	return req, nil
+}
+
 func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, *callMeta, error) {
 	allowed, known := allowedArgs[name]
 	if !known {
@@ -306,6 +407,22 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 		return v, &callMeta{verb: "R"}, err
 	}
 	switch name {
+	case "grant_propose":
+		// a signed revoke-all waiting at the relay lands before a new
+		// proposal is stored (caller-driven cycle, never ambient).
+		a.pollRelayOnce()
+		req, err := parseProposalArgs(args)
+		if err != nil {
+			return read(nil, err)
+		}
+		return read(a.proposeGrant(req))
+	case "grant_status":
+		a.pollRelayOnce()
+		requestID, _, err := argString(args, "request_id")
+		if err != nil {
+			return read(nil, err)
+		}
+		return read(a.proposalStatus(requestID), nil)
 	case "health":
 		n, expired := a.grants.activeCount()
 		a.auditExpired(expired)
@@ -313,11 +430,16 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 		if n > 0 {
 			mode = "R+grant"
 		}
+		a.approve.mu.Lock()
+		pending := a.approve.pending != nil
+		approvers := a.approve.activeApprovers()
+		a.approve.mu.Unlock()
 		return read(map[string]any{
 			"version": version, "mode": mode, "node": a.cfg.NodeName,
 			"uptime_seconds": int64(time.Since(a.started).Seconds()),
 			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
-			"live_grants": n,
+			"live_grants": n, "pending_proposal": pending,
+			"approvers": approvers, "relay_configured": a.relay != nil,
 		}, nil)
 	case "system_info":
 		return read(osSystemInfo(), nil)

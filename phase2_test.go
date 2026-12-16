@@ -168,8 +168,8 @@ func TestGrantHardCaps(t *testing.T) {
 
 func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	rig := newTestRig(t)
-	if names := rig.toolNames(t); len(names) != 9 {
-		t.Fatalf("R mode lists %d tools, want 9", len(names))
+	if names := rig.toolNames(t); len(names) != 11 {
+		t.Fatalf("R mode lists %d tools, want 11 (9 reads + propose/status)", len(names))
 	}
 	g := rig.issue(t, grantRequest{Verbs: []string{"U"}, Paths: []string{rig.root}})
 	names := rig.toolNames(t)
@@ -201,8 +201,8 @@ func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	}
 	// revoke-all returns to R
 	rig.agent.grants.revokeAll()
-	if names := rig.toolNames(t); len(names) != 9 {
-		t.Fatalf("after revoke-all lists %d tools, want 9", len(names))
+	if names := rig.toolNames(t); len(names) != 11 {
+		t.Fatalf("after revoke-all lists %d tools, want 11", len(names))
 	}
 }
 
@@ -216,7 +216,7 @@ func TestExpiryAndRestartToR(t *testing.T) {
 	}
 	// clock passes expiry: tools vanish, calls refuse, expiry audits
 	rig.agent.grants.now = func() time.Time { return base.Add(6 * time.Minute) }
-	if names := rig.toolNames(t); len(names) != 9 {
+	if names := rig.toolNames(t); len(names) != 11 {
 		t.Fatalf("expired grant still exposes tools: %v", names)
 	}
 	if result := rig.callTool(t, "file_delete", mutation(filepath.Join(rig.root, "x.txt"))); result["isError"] != true {
@@ -239,8 +239,8 @@ func TestExpiryAndRestartToR(t *testing.T) {
 	rig.agent.grants.now = time.Now
 	rig.issue(t, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}})
 	restarted := newAgent(rig.agent.cfg, rig.agent.policy, rig.agent.audit)
-	if got := len(restarted.listTools()); got != 9 {
-		t.Fatalf("restarted agent lists %d tools, want 9 (R)", got)
+	if got := len(restarted.listTools()); got != 11 {
+		t.Fatalf("restarted agent lists %d tools, want 11 (R)", got)
 	}
 	if restarted.mode() != "R" {
 		t.Fatal("restarted agent not in R mode")
@@ -463,7 +463,7 @@ func TestAuditFailureBlocksMutation(t *testing.T) {
 	if resp.OK {
 		t.Fatal("grant issued despite audit failure")
 	}
-	if names := rig.agent.listTools(); len(names) != 11 { // 9 reads + C tools from first grant
+	if names := rig.agent.listTools(); len(names) != 13 { // 11 always + C tools from first grant
 		t.Fatalf("failed issuance left grant state behind: %d tools", len(names))
 	}
 }
@@ -526,7 +526,7 @@ func TestAdminChannel(t *testing.T) {
 	if _, err := adminCall(rig.agent.cfg, adminRequest{Op: "revoke", ID: issued.Grant.ID}); err != nil {
 		t.Fatalf("admin revoke: %v", err)
 	}
-	if names := rig.toolNames(t); len(names) != 9 {
+	if names := rig.toolNames(t); len(names) != 11 {
 		t.Fatal("revoked grant still exposes tools")
 	}
 	if _, err := adminCall(rig.agent.cfg, adminRequest{Op: "revoke", ID: "grant-nope"}); err == nil {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -38,6 +40,8 @@ func main() {
 		err = cmdRevoke(os.Args[2:], true)
 	case "config":
 		err = cmdConfig(os.Args[2:])
+	case "approve":
+		err = cmdApprove(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println("local-agent", version)
 	case "help", "--help", "-h":
@@ -66,7 +70,11 @@ usage:
   local-agent revoke-all [--config path]
   local-agent token generate [--config path] [--allow-root path]... [--port n] [--node name] [--profile-root path]
   local-agent token rotate [--config path]
-  local-agent config ensure [--config path] [--profile-root path]
+  local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url]
+  local-agent approve enroll --name <key-name> [--config path]
+  local-agent approve list [--config path]
+  local-agent approve revoke [--config path] <key-name>
+  local-agent approve submit --file <signed-message.json> [--config path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
 
@@ -105,6 +113,15 @@ func cmdServe(args []string) error {
 	}
 	defer audit.close()
 	a := newAgent(cfg, policy, audit)
+	if a.approve.loadErr != nil {
+		// fail closed for phone approval, not for R: proposals and
+		// signed messages refuse until approvers.json is fixed locally.
+		fmt.Fprintf(os.Stderr, "warning: approvers store unreadable (%v); phone approval disabled, local grants unaffected\n", a.approve.loadErr)
+		audit.append(auditEntry{
+			Event: "approvers_load_failed", Caller: "local-agent", Result: "error",
+			Reason: a.approve.loadErr.Error(),
+		})
+	}
 	admin, err := startAdmin(a)
 	if err != nil {
 		return fmt.Errorf("admin channel: %w (fail closed: not serving)", err)
@@ -397,15 +414,17 @@ func cmdRevoke(args []string, all bool) error {
 }
 
 // cmdConfig ensure is the upgrade path for config fields added after
-// first install: it records profile_root (and nothing else) without
-// touching the token, allow roots, or audit settings.
+// first install: it records profile_root and the phase 2b relay fields
+// without touching the token, allow roots, audit settings, or
+// approvers.json (the pinned passkey store beside the config).
 func cmdConfig(args []string) error {
 	if len(args) < 1 || args[0] != "ensure" {
-		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path]")
+		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url]")
 	}
 	fs := flag.NewFlagSet("config ensure", flag.ContinueOnError)
 	configPath := fs.String("config", defaultConfigPath(), "config file path")
 	profileRoot := fs.String("profile-root", "", "oz's user profile to record")
+	relayBaseURL := fs.String("relay-base-url", "", "phone-approval relay base url to record")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -418,6 +437,20 @@ func cmdConfig(args []string) error {
 		cfg.ProfileRoot = *profileRoot
 		changed = true
 	}
+	if *relayBaseURL != "" && cfg.RelayBaseURL != *relayBaseURL {
+		cfg.RelayBaseURL = *relayBaseURL
+		changed = true
+	}
+	generatedRelayKey := ""
+	if cfg.RelayKey == "" {
+		key, err := newRelayKey()
+		if err != nil {
+			return err
+		}
+		cfg.RelayKey = key
+		generatedRelayKey = key
+		changed = true
+	}
 	if err := cfg.validate(); err != nil {
 		return err
 	}
@@ -425,9 +458,178 @@ func cmdConfig(args []string) error {
 		if err := cfg.save(*configPath); err != nil {
 			return err
 		}
-		fmt.Printf("config updated: profile_root=%s (token and allow roots preserved)\n", cfg.ProfileRoot)
+		fmt.Println("config updated (token, allow roots, audit, and approvers preserved)")
 	} else {
 		fmt.Println("config already current; nothing changed")
 	}
+	fmt.Printf("relay base url: %s\n", cfg.RelayBaseURL)
+	if generatedRelayKey != "" {
+		fmt.Printf("relay key generated (shown once; configure the relay server with it, it is a mailbox credential, not an approval credential):\n%s\n", generatedRelayKey)
+	}
+	return nil
+}
+
+// --- approve cli (phase 2b enrollment ceremony + approver admin) ---
+//
+// enrollment is a local ceremony: this cli runs in an elevated window,
+// shows a one-time code, oz enters it on the phone at the approval
+// origin and registers the passkey, the agent verifies attestation +
+// test signature, and this cli shows the credential fingerprint for oz
+// to confirm before the key can approve anything.
+
+func cmdApprove(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: local-agent approve enroll|list|revoke|submit ...")
+	}
+	switch args[0] {
+	case "enroll":
+		return cmdApproveEnroll(args[1:])
+	case "list":
+		return cmdApproveList(args[1:])
+	case "revoke":
+		return cmdApproveRevoke(args[1:])
+	case "submit":
+		return cmdApproveSubmit(args[1:])
+	}
+	return fmt.Errorf("unknown approve subcommand %q (want enroll, list, revoke, submit)", args[0])
+}
+
+func cmdApproveEnroll(args []string) error {
+	fs := flag.NewFlagSet("approve enroll", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	name := fs.String("name", "", "name for this approver key, e.g. phone (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*name) == "" {
+		return errors.New("--name is required (e.g. --name phone)")
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "approve_enroll_start", Name: *name})
+	if err != nil {
+		return err
+	}
+	info := resp.Enrollment
+	fmt.Printf("enrollment ceremony open for approver %q (expires %s)\n\n", info.Name, info.ExpiresAt)
+	fmt.Printf("1. on your phone, open: %s\n", info.ApprovalURL)
+	fmt.Printf("2. enter this one-time code: %s\n", info.Code)
+	fmt.Printf("3. register the passkey (biometric/pin) when prompted.\n")
+	fmt.Printf("4. the page then asks for a test signature; approve that too.\n\n")
+	fmt.Println("waiting for the phone (ctrl-c cancels the ceremony)...")
+	deadline := time.Now().Add(enrollmentExpiry + 30*time.Second)
+	for {
+		time.Sleep(2 * time.Second)
+		resp, err := adminCall(cfg, adminRequest{Op: "approve_enroll_status"})
+		if err != nil {
+			return err
+		}
+		switch resp.Enrollment.State {
+		case "test_verified":
+			fmt.Printf("\nattestation + test signature verified.\n")
+			fmt.Printf("credential fingerprint: %s\n", resp.Enrollment.Fingerprint)
+			fmt.Printf("confirm this is your phone's key. type yes to activate approver %q: ", info.Name)
+			reader := bufio.NewReader(os.Stdin)
+			answer, _ := reader.ReadString('\n')
+			if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
+				adminCall(cfg, adminRequest{Op: "approve_enroll_cancel"})
+				return errors.New("not confirmed; enrollment cancelled, key not activated")
+			}
+			resp, err := adminCall(cfg, adminRequest{Op: "approve_enroll_confirm"})
+			if err != nil {
+				return err
+			}
+			ap := resp.Approvers[0]
+			fmt.Printf("approver %q enrolled and active (alg %d, fingerprint %s).\n", ap.Name, ap.Alg, ap.Fingerprint)
+			fmt.Println("it can now approve grant proposals from the phone. revoke any time: local-agent approve revoke " + ap.Name)
+			return nil
+		case "expired", "none":
+			return errors.New("enrollment session expired or was cancelled; run approve enroll again")
+		}
+		if time.Now().After(deadline) {
+			adminCall(cfg, adminRequest{Op: "approve_enroll_cancel"})
+			return errors.New("enrollment timed out; ceremony cancelled")
+		}
+	}
+}
+
+func cmdApproveList(args []string) error {
+	fs := flag.NewFlagSet("approve list", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "approve_list"})
+	if err != nil {
+		return err
+	}
+	if len(resp.Approvers) == 0 {
+		fmt.Println("no approver keys enrolled; phone approval cannot succeed until: local-agent approve enroll --name phone")
+		return nil
+	}
+	for _, ap := range resp.Approvers {
+		fmt.Printf("%s  status=%s  alg=%d  enrolled=%s  fingerprint=%s\n",
+			ap.Name, ap.Status, ap.Alg, ap.EnrolledAt, ap.Fingerprint)
+	}
+	return nil
+}
+
+func cmdApproveRevoke(args []string) error {
+	fs := flag.NewFlagSet("approve revoke", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: local-agent approve revoke [--config path] <key-name>")
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	if _, err := adminCall(cfg, adminRequest{Op: "approve_revoke", Name: fs.Arg(0)}); err != nil {
+		return err
+	}
+	fmt.Printf("approver %q revoked; its signatures refuse from now on\n", fs.Arg(0))
+	return nil
+}
+
+// cmdApproveSubmit is the paste fallback: a signed message json (from
+// the approval page, carried by hand) submitted through the local admin
+// channel. verification is identical to the relay path.
+func cmdApproveSubmit(args []string) error {
+	fs := flag.NewFlagSet("approve submit", flag.ContinueOnError)
+	configPath := fs.String("config", defaultConfigPath(), "config file path")
+	file := fs.String("file", "", "signed message json file (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *file == "" {
+		return errors.New("--file is required")
+	}
+	data, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	var msg signedMessage
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return fmt.Errorf("parse signed message: %w", err)
+	}
+	cfg, err := loadConfigForAdmin(*configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "approve_submit", Message: &msg})
+	if err != nil {
+		return err
+	}
+	out, _ := json.MarshalIndent(resp.Result, "", "  ")
+	fmt.Println(string(out))
 	return nil
 }

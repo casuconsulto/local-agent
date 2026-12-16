@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0-phase2a"
+const version = "0.3.0-phase2b"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -213,7 +213,7 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": proto,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "local-agent", "version": version},
-			"instructions":    "gated local agent: read-only (R) by default. write tools appear in tools/list only while a live grant oz issued locally covers them; this endpoint cannot issue, extend, or widen grants, and asking it for elevation is not a thing it can do.",
+			"instructions":    "gated local agent: read-only (R) by default. write tools appear in tools/list only while a live grant covers them. grants are issued by oz locally, or by oz's passkey signature over an exact scope proposed with grant_propose (ask oz in chat first; poll grant_status). this endpoint cannot issue, extend, or widen grants itself.",
 		}
 		s.respondAudited(w, req, "initialize", nil, result, nil, start)
 	case "ping":
