@@ -168,7 +168,7 @@ func TestGrantHardCaps(t *testing.T) {
 
 func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	rig := newTestRig(t)
-	if names := rig.toolNames(t); len(names) != 11 {
+	if names := rig.toolNames(t); len(names) != 12 {
 		t.Fatalf("R mode lists %d tools, want 11 (9 reads + propose/status)", len(names))
 	}
 	g := rig.issue(t, grantRequest{Verbs: []string{"U"}, Paths: []string{rig.root}})
@@ -201,7 +201,7 @@ func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	}
 	// revoke-all returns to R
 	rig.agent.grants.revokeAll()
-	if names := rig.toolNames(t); len(names) != 11 {
+	if names := rig.toolNames(t); len(names) != 12 {
 		t.Fatalf("after revoke-all lists %d tools, want 11", len(names))
 	}
 }
@@ -216,7 +216,7 @@ func TestExpiryAndRestartToR(t *testing.T) {
 	}
 	// clock passes expiry: tools vanish, calls refuse, expiry audits
 	rig.agent.grants.now = func() time.Time { return base.Add(6 * time.Minute) }
-	if names := rig.toolNames(t); len(names) != 11 {
+	if names := rig.toolNames(t); len(names) != 12 {
 		t.Fatalf("expired grant still exposes tools: %v", names)
 	}
 	if result := rig.callTool(t, "file_delete", mutation(filepath.Join(rig.root, "x.txt"))); result["isError"] != true {
@@ -239,7 +239,7 @@ func TestExpiryAndRestartToR(t *testing.T) {
 	rig.agent.grants.now = time.Now
 	rig.issue(t, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}})
 	restarted := newAgent(rig.agent.cfg, rig.agent.policy, rig.agent.audit)
-	if got := len(restarted.listTools()); got != 11 {
+	if got := len(restarted.listTools()); got != 12 {
 		t.Fatalf("restarted agent lists %d tools, want 11 (R)", got)
 	}
 	if restarted.mode() != "R" {
@@ -526,7 +526,7 @@ func TestAdminChannel(t *testing.T) {
 	if _, err := adminCall(rig.agent.cfg, adminRequest{Op: "revoke", ID: issued.Grant.ID}); err != nil {
 		t.Fatalf("admin revoke: %v", err)
 	}
-	if names := rig.toolNames(t); len(names) != 11 {
+	if names := rig.toolNames(t); len(names) != 12 {
 		t.Fatal("revoked grant still exposes tools")
 	}
 	if _, err := adminCall(rig.agent.cfg, adminRequest{Op: "revoke", ID: "grant-nope"}); err == nil {
