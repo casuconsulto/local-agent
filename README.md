@@ -18,16 +18,19 @@ integration proof.
 
 phase 1 (R-only) is installed and proven live on the Lenovo, and phase
 2a (grants + C/U/D file tools, local issuance) is live-drilled there.
-phase 2b slices 1-3 are built: agent core (v0.3.1-phase2b), relay
-server live in casu-mcp at mcp.casuconsulto.click, approval page repo
-ozmos343/approve, and an end-to-end integration proof
+phase 2b slices 1-3 are built and live-proven: agent core
+(v0.3.1-phase2b), relay server live in casu-mcp at
+mcp.casuconsulto.click, approval page live at
+approve.casuconsulto.click, an end-to-end integration proof
 (`integration/phase2b-proof.mjs`, 50 checks: real binary + ES256
 software authenticator + fake relay + page logic headless — labeled
-in-file, not a phone ceremony). NOT yet proven: approve page prod
-deploy (awaiting oz's plain go-ahead), the Lenovo upgrade install,
-the relay key swap (box holds a placeholder until the agent's printed
-key replaces it), enrollment of a real phone passkey, and the live
-drill. exec and screenshot do not exist in this build. in R mode `tools/list` returns
+in-file, not a phone ceremony), and the real drill (iphone passkey
+enrolled, phone-approved narrow D grant, delete to trash,
+outside-scope refused). phase 2b.1 (v0.3.2-phase2b1) added the
+denial cooldown ladder, proposal/enrollment re-post healing, enroll
+re-prompt, terminal qr, and web-push doorbell (`approve
+notify-code`); relay push + page pwa shipped with it. exec and
+screenshot do not exist in this build. in R mode `tools/list` returns
 the 9 read tools plus `grant_propose`/`grant_status`/`update_propose`
 (12; a proposal exposes and issues nothing), and calling a write tool
 by name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
@@ -40,10 +43,17 @@ hard caps pin the url to this repo's releases with the tag naming the
 version, require a newer version unless explicitly rollback-flagged
 (equal/older, labeled on the page), and share the one-pending slot,
 denial cooldown ladder, and rate limits with grant proposals.
-`grant_status` reports both kinds. oz's one-time elevated install of
-this version bootstraps the acls the swap needs; the same-version
-rollback-flagged reinstall is the first drill. spec section 4 has the
-full design.
+`grant_status` reports both kinds. release v0.3.3-phase2b2 is on
+github (asset `local-agent-windows-amd64.zip`, slim zip: exe +
+install.ps1 + this readme under `local-agent/`). integration proof:
+`integration/phase2b2-proof.mjs`, 56 checks — real binary + page
+logic + fake relay for proposal/render/sign/verify/apply-refusal,
+kind confusion both ways, replay, shared cooldown; approved-apply
+success (linux swap, rollback, hash mismatch) at go-test level via
+the internal fetcher seam, labeled in-file. oz's one-time elevated
+install of this version is pending and bootstraps the acls the swap
+needs; the same-version rollback-flagged reinstall is the first
+drill after it. spec section 4 has the full design.
 
 ## how it fits together
 
@@ -294,11 +304,12 @@ purges them.
 
 ## known limits
 
-- phase 2b live proof is owed: page prod deploy (oz go-ahead), Lenovo
-  upgrade to v0.3.1-phase2b, relay key swap, iphone enrollment with
-  local fingerprint confirmation, phone-approved drill. windows-
-  specific proof outstanding: admin token file acl behavior, junction
-  escapes on ntfs, service account modify on allow roots.
+- phase 2b.2 live proof is owed: oz's elevated bootstrap install of
+  v0.3.3-phase2b2, then the same-version rollback-flagged reinstall
+  drill (windows rename-running-exe + service failure-action restart
+  + helper rollback are compile-/linux-proven only until then).
+  windows-specific proof outstanding: admin token file acl behavior,
+  junction escapes on ntfs, service account modify on allow roots.
 - write tools are text-only (utf-8, no nul); binary create/write is not
   a surface. `file_move` refuses cross-volume rather than silently
   becoming copy+delete.

@@ -79,7 +79,18 @@ replay, hash mismatch no-swap, zip-slip, linux swap+restart+
 rollback harness with a fake release server); the windows
 rename-running-exe + service-restart mechanics are compile-checked
 only until the Lenovo drill. relay push for update proposals and
-the approval page update card are sibling slices.
+the approval page update card are sibling slices. slice 3
+(integration proof + release) done Dec 16, 2026:
+`integration/phase2b2-proof.mjs` 56/56 (real binary + real page
+logic headless + fake relay: caps, rollback-equal render/sign,
+agent verify, apply-refusal on fake signed hashes with no swap,
+replay, kind confusion both ways, shared denial cooldown; the
+approved-apply success paths run as named go tests through the
+internal fetcher seam, which no env/config/tool input can reach —
+labeled in-file), phase2b proof still 50/50, release
+v0.3.3-phase2b2 published with the slim zip. still owed: oz's
+elevated bootstrap install and the same-version drill on the
+Lenovo.
 
 amended Dec 16, 2026: phase 2b.1 (agent slice; relay/page slices are
 separate work in casu-mcp and the approve repo). v0.3.1-phase2b was
@@ -1327,8 +1338,10 @@ be written, mutations refuse (principle 6).
   flag, hash pins), download/verify/safe-extract, rename swap +
   detached helper + health-window rollback, boot-ok audit marker,
   canonical fixture vector, installer acl for the exe + `updates/`.
-  relay push + approval page update card are sibling slices;
-  release zip + github release + Lenovo drill follow. prove:
+  relay push + approval page update card shipped as sibling
+  slices; integration proof (56 checks) + release v0.3.3-phase2b2
+  done Dec 16, 2026; oz bootstrap install + Lenovo drill follow.
+  prove:
   same-version rollback-flagged reinstall drill on the Lenovo
   (identical binary, full pipeline), then the first real bump;
   hash-mismatch and denial leave the running binary untouched;
