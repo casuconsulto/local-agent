@@ -259,9 +259,11 @@ class El {
     this.innerHTML = ""; this.value = ""; this.hidden = false;
     this.disabled = false; this.textContent = ""; this.checked = true;
     this.dataset = {}; this.handlers = {};
+    this.classList = { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } };
   }
   addEventListener(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
   async click() { for (const fn of this.handlers.click || []) await fn(); }
+  scrollIntoView() {}
 }
 const el = (sel) => { if (!elements.has(sel)) elements.set(sel, new El()); return elements.get(sel); };
 let phaseSeq = 0;
@@ -275,9 +277,11 @@ async function loadPage(search, fakeBase) {
   globalThis.location = { search };
   globalThis.localStorage = { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = v; } };
   globalThis.window = globalThis;
+  globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
   globalThis.PublicKeyCredential = function () {};
   Object.defineProperty(globalThis, "navigator", {
     value: {
+      userAgent: "phase2b-proof", platform: "node", maxTouchPoints: 0,
       credentials: {
         create: async ({ publicKey }) => authenticator.create(publicKey),
         get: async ({ publicKey }) => authenticator.get(publicKey),
