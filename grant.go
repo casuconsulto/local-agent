@@ -43,18 +43,22 @@ var writeToolVerbs = map[string]string{
 }
 
 // always-exposed non-write tools: the 9 reads plus grant_propose/
-// grant_status (phase 2b; a proposal exposes and issues nothing).
+// grant_status (phase 2b) and update_propose (phase 2b.2); a
+// proposal exposes and issues nothing. 12 tools in R mode.
 var readToolNames = map[string]bool{
 	"health": true, "system_info": true, "disk_usage": true,
 	"dir_list": true, "file_read": true, "file_stat": true,
 	"process_list": true, "service_list": true, "diagnose": true,
-	"grant_propose": true, "grant_status": true,
+	"grant_propose": true, "grant_status": true, "update_propose": true,
 }
 
 // grant is one issued write exposure. paths are canonical filesystem
 // paths (junctions/symlinks resolved at issuance); the canonical byte
 // encoding normalizes them further for comparison and signing.
 type grant struct {
+	// Kind is the relay payload discriminator (proposal.kind);
+	// excluded from canonical bytes, where the field set is fixed.
+	Kind           string    `json:"kind,omitempty"`
 	ID             string    `json:"id"`
 	Verbs          []string  `json:"verbs"`
 	Paths          []string  `json:"paths"`
@@ -407,6 +411,7 @@ func (c *grantCaps) validateAndBuild(req grantRequest, issuedBy string, now time
 		return nil, err
 	}
 	return &grant{
+		Kind:           "grant",
 		ID:             id,
 		Verbs:          verbs,
 		Paths:          paths,

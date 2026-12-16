@@ -18,10 +18,11 @@ import (
 
 // read tools are always exposed. write tools (phase 2a) appear in
 // tools/list only while a live grant covers them; in R mode the list is
-// exactly the 9 reads plus grant_propose/grant_status (phase 2b: a
-// proposal exposes nothing and issues nothing; only oz's passkey
-// signature over the exact scope can do that), and calling a write tool
-// refuses and audits. exec and screenshot do not exist in this build.
+// exactly the 9 reads plus grant_propose/grant_status/update_propose
+// (phases 2b/2b.2: a proposal exposes nothing and issues nothing; only
+// oz's passkey signature over the exact scope or release can do that),
+// and calling a write tool refuses and audits. exec and screenshot do
+// not exist in this build.
 
 type toolDef struct {
 	Name        string         `json:"name"`
@@ -148,31 +149,41 @@ func proposalToolDefs() []toolDef {
 				"recursive_paths": strArray("exact paths recursive dir_delete may remove (must match a paths entry)"),
 				"reason":          prop("string", "why this grant, shown to oz on the approval page and audited"),
 			}, "verbs", "paths", "reason")},
-		{"grant_status", "status of a grant proposal: pending, approved, denied (with oz's denial text if any), expired, refused, or unknown. omit request_id for the latest",
+		{"grant_status", "status of a grant or update proposal (result carries kind): pending, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown. omit request_id for the latest",
 			schema(map[string]any{
-				"request_id": prop("string", "request id from grant_propose (optional)"),
+				"request_id": prop("string", "request id from grant_propose or update_propose (optional)"),
 			})},
+		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; one pending request across grant and update, 5-minute expiry, denial cooldown. ask oz in chat first, with the version, changelog, and why",
+			schema(map[string]any{
+				"version":    prop("string", "release version, semver-ish x.y.z[-prerelease]; must be newer than running unless rollback=true (then equal or older)"),
+				"url":        prop("string", "exactly https://github.com/ozmos343/local-agent/releases/download/<tag>/local-agent-windows-amd64.zip with tag v<version> or <version>"),
+				"zip_sha256": prop("string", "sha256 of the release zip, 64 lowercase hex"),
+				"exe_sha256": prop("string", "sha256 of local-agent.exe inside the zip, 64 lowercase hex"),
+				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
+				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
+			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
 	}
 }
 
 var allowedArgs = map[string]map[string]bool{
 	"health": {}, "system_info": {},
-	"disk_usage":    {"path": true},
-	"dir_list":      {"path": true, "offset": true, "limit": true},
-	"file_read":     {"path": true, "max_bytes": true},
-	"file_stat":     {"path": true, "hash": true},
-	"process_list":  {"limit": true, "name_contains": true},
-	"service_list":  {"state": true, "limit": true},
-	"diagnose":      {"name": true, "days": true, "min_bytes": true, "limit": true},
-	"file_create":   {"path": true, "content": true, "confirm": true, "reason": true},
-	"dir_create":    {"path": true, "confirm": true, "reason": true},
-	"file_write":    {"path": true, "content": true, "confirm": true, "reason": true},
-	"file_move":     {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_copy":     {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_delete":   {"path": true, "hard_delete": true, "confirm": true, "reason": true},
-	"dir_delete":    {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
-	"grant_propose": {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
-	"grant_status":  {"request_id": true},
+	"disk_usage":     {"path": true},
+	"dir_list":       {"path": true, "offset": true, "limit": true},
+	"file_read":      {"path": true, "max_bytes": true},
+	"file_stat":      {"path": true, "hash": true},
+	"process_list":   {"limit": true, "name_contains": true},
+	"service_list":   {"state": true, "limit": true},
+	"diagnose":       {"name": true, "days": true, "min_bytes": true, "limit": true},
+	"file_create":    {"path": true, "content": true, "confirm": true, "reason": true},
+	"dir_create":     {"path": true, "confirm": true, "reason": true},
+	"file_write":     {"path": true, "content": true, "confirm": true, "reason": true},
+	"file_move":      {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_copy":      {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_delete":    {"path": true, "hard_delete": true, "confirm": true, "reason": true},
+	"dir_delete":     {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
+	"grant_propose":  {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
+	"grant_status":   {"request_id": true},
+	"update_propose": {"version": true, "url": true, "zip_sha256": true, "exe_sha256": true, "changelog": true, "rollback": true},
 }
 
 type agent struct {
@@ -184,6 +195,22 @@ type agent struct {
 	approve *approveState
 	relay   *relayClient // nil when relay unconfigured
 	started time.Time
+
+	// phase 2b.2 self-update seams. currentVersion is the running
+	// version caps judge against (the version const in production;
+	// tests set it to exercise monotonicity). exePath/serveArgs are
+	// resolved at serve time. updateFetch/updateApplyHook/exitProcess
+	// are test seams, never reachable from the tool surface.
+	currentVersion  string
+	exePath         string
+	serveArgs       []string
+	healthWindow    time.Duration
+	updateFetch     updateFetcher
+	updateApplyHook func(*updateProposal)
+	spawnHelperHook func(helperPath, pendingPath string) error
+	restartMode     string // "" = scm on windows, exec elsewhere
+	updatePID       int    // 0 = os.Getpid; tests point at a dummy process
+	exitProcess     func(int)
 }
 
 // newAgent wires an agent in R mode: the grant store starts empty, which
@@ -209,7 +236,8 @@ func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
 	a := &agent{
 		cfg: cfg, policy: policy, audit: audit,
 		grants: newGrantStore(), caps: caps, approve: newApproveState(cfg),
-		started: time.Now(),
+		started: time.Now(), currentVersion: version,
+		healthWindow: updateHealthWindow, exitProcess: os.Exit,
 	}
 	a.relay = newRelayClient(a)
 	return a
@@ -240,8 +268,8 @@ func (a *agent) mode() string {
 }
 
 // listTools is the dynamic tools/list: 9 reads + grant_propose/
-// grant_status always (11 in R), plus exactly the write tools live
-// grants expose.
+// grant_status/update_propose always (12 in R), plus exactly the
+// write tools live grants expose.
 func (a *agent) listTools() []toolDef {
 	defs := readToolDefs()
 	defs = append(defs, proposalToolDefs()...)
@@ -363,6 +391,35 @@ func parseProposalArgs(args map[string]any) (grantRequest, error) {
 	return req, nil
 }
 
+// parseUpdateArgs turns update_propose arguments into an
+// updateRequest; caps and canonicalization live in update.go, shared
+// with signed-object revalidation.
+func parseUpdateArgs(args map[string]any) (updateRequest, error) {
+	var req updateRequest
+	var err error
+	for _, f := range []struct {
+		key string
+		dst *string
+	}{
+		{"version", &req.Version}, {"url", &req.URL},
+		{"zip_sha256", &req.ZipSHA256}, {"exe_sha256", &req.ExeSHA256},
+		{"changelog", &req.Changelog},
+	} {
+		v, present, err := argString(args, f.key)
+		if err != nil {
+			return req, err
+		}
+		if !present || strings.TrimSpace(v) == "" {
+			return req, fmt.Errorf("%s is required", f.key)
+		}
+		*f.dst = v
+	}
+	if req.Rollback, err = argBool(args, "rollback"); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
 func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, *callMeta, error) {
 	allowed, known := allowedArgs[name]
 	if !known {
@@ -416,6 +473,13 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			return read(nil, err)
 		}
 		return read(a.proposeGrant(req))
+	case "update_propose":
+		a.pollRelayOnce()
+		req, err := parseUpdateArgs(args)
+		if err != nil {
+			return read(nil, err)
+		}
+		return read(a.proposeUpdate(req))
 	case "grant_status":
 		a.pollRelayOnce()
 		requestID, _, err := argString(args, "request_id")

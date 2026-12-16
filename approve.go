@@ -216,14 +216,49 @@ func saveApprovers(path string, approvers []*approver) error {
 
 type pendingProposal struct {
 	requestID string
+	kind      string // "grant" | "update" (phase 2b.2): one pending slot across kinds
 	grant     *grant // provisional: issued only if oz signs this scope (or a narrowing)
+	update    *updateProposal
 	nonce     []byte
 	expiresAt time.Time
 }
 
+// canonicalBytes/Hash and summary dispatch on kind so expiry, denial,
+// burn, and revoke paths treat both proposal kinds identically; the
+// kind-specific verification lives in applyApprovalLocked /
+// applySignedUpdateLocked and never crosses over.
+func (p *pendingProposal) canonicalBytes() []byte {
+	if p.kind == "update" {
+		return p.update.canonicalBytes()
+	}
+	return p.grant.canonicalBytes()
+}
+
+func (p *pendingProposal) canonicalHash() string {
+	sum := sha256.Sum256(p.canonicalBytes())
+	return hex.EncodeToString(sum[:])
+}
+
+func (p *pendingProposal) summary() string {
+	if p.kind == "update" {
+		return p.update.summary()
+	}
+	return p.grant.Reason
+}
+
+func (p *pendingProposal) version() string {
+	if p.kind == "update" {
+		return p.update.Version
+	}
+	return ""
+}
+
 type proposalOutcome struct {
 	requestID     string
-	status        string // approved | denied | expired | refused | revoked
+	status        string // approved | denied | expired | refused | revoked | update_failed
+	kind          string // grant | update
+	version       string // update only
+	detail        string // update apply state / failure reason
 	denialText    string
 	grantID       string
 	keyName       string
@@ -302,13 +337,13 @@ func (a *agent) expirePendingLocked(now time.Time) {
 	p := s.pending
 	s.pending = nil
 	s.outcome = &proposalOutcome{
-		requestID: p.requestID, status: "expired",
-		canonicalHash: p.grant.canonicalHash(), at: now,
+		requestID: p.requestID, status: "expired", kind: p.kind, version: p.version(),
+		canonicalHash: p.canonicalHash(), at: now,
 	}
 	a.audit.append(auditEntry{
 		Event: "proposal_expired", Caller: "local-agent", Result: "ok",
-		Reason: "proposal expired unanswered: " + p.grant.Reason,
-		Args:   map[string]any{"request_id": p.requestID, "canonical_hash": p.grant.canonicalHash()},
+		Reason: "proposal expired unanswered: " + p.summary(),
+		Args:   map[string]any{"kind": p.kind, "request_id": p.requestID, "canonical_hash": p.canonicalHash()},
 	})
 }
 
@@ -331,30 +366,24 @@ func newRequestID(now time.Time) (string, error) {
 // request, audit, announce via relay. it exposes nothing and issues
 // nothing; only oz's signature over this exact scope (or a narrowing of
 // it) can turn it into a grant.
-func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
+// proposeGateLocked is the shared gate for grant and update
+// proposals (phase 2b.2): approvers store readable, one pending
+// request across kinds, denial cooldown, proposal rate limits. the
+// caller audits refusals with its kind-specific args. expire runs
+// here so a lapsed pending never blocks a fresh proposal.
+func (a *agent) proposeGateLocked(now time.Time) error {
 	s := a.approve
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
 	a.expirePendingLocked(now)
-	refuse := func(err error) (map[string]any, error) {
-		a.audit.append(auditEntry{
-			Event: "proposal_refused", Caller: a.cfg.TokenID, Result: "refused",
-			Reason: err.Error(),
-			Args:   map[string]any{"verbs": strings.Join(req.Verbs, ""), "paths": strings.Join(req.Paths, ",")},
-		})
-		return nil, err
-	}
 	if s.loadErr != nil {
-		return refuse(fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr))
+		return fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr)
 	}
 	if s.pending != nil {
-		return refuse(fmt.Errorf("proposal %s is already pending until %s; one pending request at a time",
-			s.pending.requestID, s.pending.expiresAt.UTC().Format(time.RFC3339)))
+		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant and update",
+			s.pending.kind, s.pending.requestID, s.pending.expiresAt.UTC().Format(time.RFC3339))
 	}
 	if now.Before(s.cooldownUntil) {
-		return refuse(fmt.Errorf("denial cooldown until %s; oz said no, ask again later",
-			s.cooldownUntil.UTC().Format(time.RFC3339)))
+		return fmt.Errorf("denial cooldown until %s; oz said no, ask again later",
+			s.cooldownUntil.UTC().Format(time.RFC3339))
 	}
 	kept := s.proposeTimes[:0]
 	for _, t := range s.proposeTimes {
@@ -364,10 +393,29 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 	}
 	s.proposeTimes = kept
 	if len(s.proposeTimes) >= proposalRateMax {
-		return refuse(fmt.Errorf("proposal rate limit: %d proposals in the last hour", proposalRateMax))
+		return fmt.Errorf("proposal rate limit: %d proposals in the last hour", proposalRateMax)
 	}
 	if n := len(s.proposeTimes); n > 0 && now.Sub(s.proposeTimes[n-1]) < proposalMinGap {
-		return refuse(fmt.Errorf("proposal rate limit: wait %s between proposals", proposalMinGap))
+		return fmt.Errorf("proposal rate limit: wait %s between proposals", proposalMinGap)
+	}
+	return nil
+}
+
+func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
+	s := a.approve
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	refuse := func(err error) (map[string]any, error) {
+		a.audit.append(auditEntry{
+			Event: "proposal_refused", Caller: a.cfg.TokenID, Result: "refused",
+			Reason: err.Error(),
+			Args:   map[string]any{"kind": "grant", "verbs": strings.Join(req.Verbs, ""), "paths": strings.Join(req.Paths, ",")},
+		})
+		return nil, err
+	}
+	if err := a.proposeGateLocked(now); err != nil {
+		return refuse(err)
 	}
 	g, err := a.caps.validateAndBuild(req, "oz-phone-passkey", now)
 	if err != nil {
@@ -382,14 +430,14 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 		return refuse(err)
 	}
 	p := &pendingProposal{
-		requestID: requestID, grant: g, nonce: nonce,
+		requestID: requestID, kind: "grant", grant: g, nonce: nonce,
 		expiresAt: now.Add(proposalExpiry),
 	}
 	if err := a.audit.append(auditEntry{
 		Event: "proposal_created", Caller: a.cfg.TokenID, Result: "ok",
 		Reason: g.Reason,
 		Args: map[string]any{
-			"request_id": requestID, "canonical_hash": g.canonicalHash(),
+			"kind": "grant", "request_id": requestID, "canonical_hash": g.canonicalHash(),
 			"verbs": strings.Join(g.Verbs, ""), "paths": strings.Join(g.Paths, ","),
 			"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
 			"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
@@ -407,9 +455,13 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 // carries: everything the approval page needs to render the exact scope
 // and compute the challenge, nothing that can mint approval by itself.
 func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
+	if p.kind == "update" {
+		return a.updateProposalViewLocked(p)
+	}
 	canonical := p.grant.canonicalBytes()
 	return map[string]any{
 		"status":             "pending",
+		"kind":               "grant",
 		"request_id":         p.requestID,
 		"node_id":            a.cfg.NodeName,
 		"proposal":           p.grant,
@@ -425,27 +477,45 @@ func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
 	}
 }
 
-// proposalStatus is the grant_status tool.
+// proposalStatus is the grant_status tool: unified across grant and
+// update proposals (phase 2b.2; the name is kept). update outcomes
+// that survive the restart they cause (applied / rolled_back) are
+// answered from the marker files in updates/ when memory has no
+// outcome for the request id.
 func (a *agent) proposalStatus(requestID string) map[string]any {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a.expirePendingLocked(s.now())
 	if s.pending != nil && (requestID == "" || requestID == s.pending.requestID) {
-		return map[string]any{
+		out := map[string]any{
 			"status":         "pending",
+			"kind":           s.pending.kind,
 			"request_id":     s.pending.requestID,
-			"canonical_hash": s.pending.grant.canonicalHash(),
+			"canonical_hash": s.pending.canonicalHash(),
 			"expires_at":     s.pending.expiresAt.UTC().Format(time.RFC3339),
 			"approval_url":   approvalOrigin + "/?request=" + s.pending.requestID,
 		}
+		if s.pending.kind == "update" {
+			out["version"] = s.pending.update.Version
+			out["current_version"] = s.pending.update.CurrentVersion
+			out["rollback"] = s.pending.update.Rollback
+		}
+		return out
 	}
 	if s.outcome != nil && (requestID == "" || requestID == s.outcome.requestID) {
 		out := map[string]any{
 			"status":         s.outcome.status,
+			"kind":           s.outcome.kind,
 			"request_id":     s.outcome.requestID,
 			"canonical_hash": s.outcome.canonicalHash,
 			"at":             s.outcome.at.UTC().Format(time.RFC3339),
+		}
+		if s.outcome.version != "" {
+			out["version"] = s.outcome.version
+		}
+		if s.outcome.detail != "" {
+			out["detail"] = s.outcome.detail
 		}
 		if s.outcome.denialText != "" {
 			out["denial_text"] = s.outcome.denialText
@@ -456,7 +526,23 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 		if s.outcome.keyName != "" {
 			out["key_name"] = s.outcome.keyName
 		}
+		// an approved update that has since swapped and restarted is
+		// answered by the markers even if this process still holds
+		// the pre-swap outcome (it cannot after a real swap; the
+		// marker check also covers the helper finishing first).
+		if s.outcome.kind == "update" && s.outcome.status == "approved" {
+			if m := a.updateMarkerStatus(s.outcome.requestID); m != nil {
+				for k, v := range m {
+					out[k] = v
+				}
+			}
+		}
 		return out
+	}
+	if requestID != "" {
+		if m := a.updateMarkerStatus(requestID); m != nil {
+			return m
+		}
 	}
 	return map[string]any{"status": "unknown", "request_id": requestID}
 }
@@ -469,18 +555,19 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 // locally opened session) are ever accepted. signed enroll/widen/extend
 // outside those shapes refuse by name.
 type signedMessage struct {
-	Kind          string       `json:"kind"`
-	RequestID     string       `json:"request_id,omitempty"`
-	Proposal      *grant       `json:"proposal,omitempty"`    // approval: the signed scope
-	DenialText    string       `json:"denial_text,omitempty"` // denial: oz's optional text
-	IssuedAt      string       `json:"issued_at,omitempty"`   // revoke_all
-	Nonce         string       `json:"nonce,omitempty"`       // revoke_all, base64url 128-bit
-	NodeID        string       `json:"node_id,omitempty"`     // revoke_all / enrollment echo
-	EnrollmentID  string       `json:"enrollment_id,omitempty"`
-	Code          string       `json:"code,omitempty"` // enrollment one-time code
-	Attestation   *attestation `json:"attestation,omitempty"`
-	TestAssertion *assertion   `json:"test_assertion,omitempty"`
-	Assertion     *assertion   `json:"assertion,omitempty"`
+	Kind          string          `json:"kind"`
+	RequestID     string          `json:"request_id,omitempty"`
+	Proposal      *grant          `json:"proposal,omitempty"`    // approval: the signed scope
+	Update        *updateProposal `json:"update,omitempty"`      // update: the signed release
+	DenialText    string          `json:"denial_text,omitempty"` // denial: oz's optional text
+	IssuedAt      string          `json:"issued_at,omitempty"`   // revoke_all
+	Nonce         string          `json:"nonce,omitempty"`       // revoke_all, base64url 128-bit
+	NodeID        string          `json:"node_id,omitempty"`     // revoke_all / enrollment echo
+	EnrollmentID  string          `json:"enrollment_id,omitempty"`
+	Code          string          `json:"code,omitempty"` // enrollment one-time code
+	Attestation   *attestation    `json:"attestation,omitempty"`
+	TestAssertion *assertion      `json:"test_assertion,omitempty"`
+	Assertion     *assertion      `json:"assertion,omitempty"`
 }
 
 // processSignedMessage verifies and applies one signed message. source
@@ -496,7 +583,7 @@ func (a *agent) processSignedMessage(msg signedMessage, source string) (map[stri
 	case "enroll", "widen", "extend", "issue":
 		a.audit.append(auditEntry{
 			Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
-			Reason: fmt.Sprintf("signed %q via phone refused: the phone can approve a pending proposal, deny it, or revoke all; it can never enroll, widen, extend, or issue", msg.Kind),
+			Reason: fmt.Sprintf("signed %q via phone refused: the phone can approve a pending proposal, approve a pending update, deny either, or revoke all; it can never enroll, widen, extend, or issue", msg.Kind),
 			Args:   map[string]any{"source": source, "kind": msg.Kind},
 		})
 		return nil, fmt.Errorf("signed %q via phone refused", msg.Kind)
@@ -576,15 +663,15 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	s.pending = nil
 	burn := func(status string, err error) (map[string]any, error) {
 		s.outcome = &proposalOutcome{
-			requestID: p.requestID, status: status,
-			canonicalHash: p.grant.canonicalHash(), at: now,
+			requestID: p.requestID, status: status, kind: p.kind, version: p.version(),
+			canonicalHash: p.canonicalHash(), at: now,
 		}
 		a.audit.append(auditEntry{
 			Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
 			Reason: err.Error() + " (nonce burned)",
 			Args: map[string]any{
-				"source": source, "kind": msg.Kind, "request_id": p.requestID,
-				"canonical_hash": p.grant.canonicalHash(),
+				"source": source, "kind": msg.Kind, "pending_kind": p.kind, "request_id": p.requestID,
+				"canonical_hash": p.canonicalHash(),
 			},
 		})
 		return nil, err
@@ -596,10 +683,37 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	if err != nil {
 		return burn("refused", err)
 	}
-	if msg.Kind == "denial" {
+	// kind confusion is impossible. the wire shape is symmetric
+	// (slice 2 page contract): kind "approval" carrying a proposal
+	// object answers a grant proposal; kind "approval" carrying an
+	// update object answers an update proposal; the canonical
+	// action inside the signed bytes ("update") is the authority,
+	// the update field is its echo. denial answers either kind (it
+	// only narrows). a crossed or ambiguous answer burns the nonce
+	// like any other garbage addressed to the request, and
+	// issues/downloads nothing.
+	switch msg.Kind {
+	case "denial":
 		return a.applyDenialLocked(msg, p, ap, source, now, burn)
+	case "approval":
+		switch {
+		case msg.Proposal != nil && msg.Update != nil:
+			return burn("refused", errors.New("approval carries both a grant proposal and an update object; ambiguous kinds refuse"))
+		case msg.Update != nil:
+			if p.kind != "update" {
+				return burn("refused", errors.New("signed update approval cannot answer a grant proposal; no grant issued, no update started"))
+			}
+			return a.applySignedUpdateLocked(msg, p, ap, source, now, burn)
+		case msg.Proposal != nil:
+			if p.kind != "grant" {
+				return burn("refused", errors.New("signed grant approval cannot answer an update proposal; no grant issued, no update started"))
+			}
+			return a.applyApprovalLocked(msg, p, ap, source, now, burn)
+		default:
+			return burn("refused", errors.New("approval carries neither a grant proposal nor an update object"))
+		}
 	}
-	return a.applyApprovalLocked(msg, p, ap, source, now, burn)
+	return burn("refused", fmt.Errorf("unknown proposal answer kind %q", msg.Kind))
 }
 
 func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *approver, source string, now time.Time, burn func(string, error) (map[string]any, error)) (map[string]any, error) {
@@ -621,8 +735,8 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 		return burn("refused", err)
 	}
 	s.outcome = &proposalOutcome{
-		requestID: p.requestID, status: "denied", denialText: text,
-		keyName: ap.Name, canonicalHash: p.grant.canonicalHash(), at: now,
+		requestID: p.requestID, status: "denied", kind: p.kind, version: p.version(), denialText: text,
+		keyName: ap.Name, canonicalHash: p.canonicalHash(), at: now,
 	}
 	// ladder: count this signed denial against the rolling window.
 	kept := s.denialTimes[:0]
@@ -636,16 +750,16 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 	s.cooldownUntil = now.Add(cooldown)
 	a.audit.append(auditEntry{
 		Event: "proposal_denied", Caller: "oz-phone-passkey", Result: "ok",
-		Reason: "oz denied proposal: " + p.grant.Reason,
+		Reason: "oz denied proposal: " + p.summary(),
 		Args: map[string]any{
-			"source": source, "request_id": p.requestID, "key_name": ap.Name,
-			"canonical_hash": p.grant.canonicalHash(), "assertion_hash": assertionHash(*msg.Assertion),
+			"source": source, "kind": p.kind, "request_id": p.requestID, "key_name": ap.Name,
+			"canonical_hash": p.canonicalHash(), "assertion_hash": assertionHash(*msg.Assertion),
 			"denial_text": text, "cooldown_until": s.cooldownUntil.UTC().Format(time.RFC3339),
 			"cooldown_seconds": int64(cooldown.Seconds()), "denials_in_window": len(s.denialTimes),
 		},
 	})
 	return map[string]any{
-		"status": "denied", "request_id": p.requestID, "denial_text": text, "key_name": ap.Name,
+		"status": "denied", "kind": p.kind, "request_id": p.requestID, "denial_text": text, "key_name": ap.Name,
 		"cooldown_until": s.cooldownUntil.UTC().Format(time.RFC3339), "cooldown_seconds": int64(cooldown.Seconds()),
 	}, nil
 }
@@ -735,6 +849,9 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	if msg.Proposal == nil {
 		return burn("refused", errors.New("approval carries no signed proposal scope"))
 	}
+	if msg.Update != nil {
+		return burn("refused", errors.New("grant approval also carries an update object; ambiguous kinds refuse"))
+	}
 	signed := msg.Proposal
 	if violations := subsetViolations(signed, p.grant, now); len(violations) > 0 {
 		return burn("refused", fmt.Errorf("signed scope is not a narrowing of the pending proposal: %s", strings.Join(violations, "; ")))
@@ -791,11 +908,11 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	s.denialTimes = nil
 	s.cooldownUntil = time.Time{}
 	s.outcome = &proposalOutcome{
-		requestID: p.requestID, status: "approved", grantID: validated.ID,
+		requestID: p.requestID, status: "approved", kind: "grant", grantID: validated.ID,
 		keyName: ap.Name, canonicalHash: validated.canonicalHash(), at: now,
 	}
 	return map[string]any{
-		"status": "approved", "request_id": p.requestID,
+		"status": "approved", "kind": "grant", "request_id": p.requestID,
 		"grant_id": validated.ID, "key_name": ap.Name,
 		"canonical_hash": validated.canonicalHash(),
 		"expires_at":     validated.ExpiresAt.UTC().Format(time.RFC3339),
@@ -868,8 +985,8 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 	if s.pending != nil {
 		cancelled = s.pending.requestID
 		s.outcome = &proposalOutcome{
-			requestID: cancelled, status: "revoked",
-			canonicalHash: s.pending.grant.canonicalHash(), at: now,
+			requestID: cancelled, status: "revoked", kind: s.pending.kind, version: s.pending.version(),
+			canonicalHash: s.pending.canonicalHash(), at: now,
 		}
 		s.pending = nil
 	}

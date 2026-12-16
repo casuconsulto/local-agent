@@ -159,6 +159,62 @@
       "challenge_b64url": "gnAI25q2pIMYP1vMOmyBAvYX0yzMC_biXQUkxXY2Ii0"
     }
   ],
+  "canonical_update_rules": [
+    "phase 2b.2 signed self-update: json object, keys sorted lexicographically, no whitespace, utf-8, no html escaping of <>& (JSON.stringify semantics)",
+    "every field explicit: action (\"update\"), changelog (<=500 chars), current_version, exe_sha256, expires_at, id (the request id), issued_at, issued_by (\"oz-phone-passkey\"), node_id, rollback (bool), url, version, zip_sha256",
+    "hashes lowercase hex 64; url exactly https://github.com/ozmos343/local-agent/releases/download/<tag>/local-agent-windows-amd64.zip with tag v<version> or <version>",
+    "times utc rfc3339 seconds; expires_at is the 5-minute proposal expiry",
+    "changelog must not contain U+2028/U+2029 (agent refuses); all other unicode is raw utf-8",
+    "challenge = sha256(canonical_bytes_utf8 || nonce_raw_bytes || node_id_utf8), base64url, same construction as grants; denial of an update is the existing signed denial referencing the request id"
+  ],
+  "update_vectors": [
+    {
+      "name": "update-basic",
+      "update": {
+        "action": "update",
+        "changelog": "phase 2b.2 signed self-update + denial cooldown ladder fixes",
+        "current_version": "0.3.2-phase2b1",
+        "exe_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expires_at": "2026-12-16T18:05:00Z",
+        "id": "req-20261216-180000-a1b2c3",
+        "issued_at": "2026-12-16T18:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "node_id": "flyusa-32",
+        "rollback": false,
+        "url": "https://github.com/ozmos343/local-agent/releases/download/v0.3.3-phase2b2/local-agent-windows-amd64.zip",
+        "version": "0.3.3-phase2b2",
+        "zip_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "canonical_bytes": "{\"action\":\"update\",\"changelog\":\"phase 2b.2 signed self-update + denial cooldown ladder fixes\",\"current_version\":\"0.3.2-phase2b1\",\"exe_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expires_at\":\"2026-12-16T18:05:00Z\",\"id\":\"req-20261216-180000-a1b2c3\",\"issued_at\":\"2026-12-16T18:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"node_id\":\"flyusa-32\",\"rollback\":false,\"url\":\"https://github.com/ozmos343/local-agent/releases/download/v0.3.3-phase2b2/local-agent-windows-amd64.zip\",\"version\":\"0.3.3-phase2b2\",\"zip_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+      "canonical_sha256": "3fbab8ebc30cdbd2c2c69ffc3af583a38533bad639ebb87708336493a34d32f2",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "qXNQR7JR9pgl_NWsL0OYqHRjzvwAYOOmXspCs_Sfq8o"
+    },
+    {
+      "name": "update-rollback-reinstall-unicode-changelog",
+      "update": {
+        "action": "update",
+        "changelog": "reinstall drill — same binary <identical> & hash-pinned, oz said so",
+        "current_version": "0.3.3-phase2b2",
+        "exe_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "expires_at": "2026-12-16T19:05:00Z",
+        "id": "req-20261216-190000-d4e5f6",
+        "issued_at": "2026-12-16T19:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "node_id": "flyusa-32",
+        "rollback": true,
+        "url": "https://github.com/ozmos343/local-agent/releases/download/v0.3.3-phase2b2/local-agent-windows-amd64.zip",
+        "version": "0.3.3-phase2b2",
+        "zip_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+      "canonical_bytes": "{\"action\":\"update\",\"changelog\":\"reinstall drill — same binary <identical> & hash-pinned, oz said so\",\"current_version\":\"0.3.3-phase2b2\",\"exe_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"expires_at\":\"2026-12-16T19:05:00Z\",\"id\":\"req-20261216-190000-d4e5f6\",\"issued_at\":\"2026-12-16T19:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"node_id\":\"flyusa-32\",\"rollback\":true,\"url\":\"https://github.com/ozmos343/local-agent/releases/download/v0.3.3-phase2b2/local-agent-windows-amd64.zip\",\"version\":\"0.3.3-phase2b2\",\"zip_sha256\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"}",
+      "canonical_sha256": "fc8ca9b08a5b46e48d0e242866bff99061670ed0f70065b82157bdf1ada38a41",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "feaKOVGFPfqOH5TY8qHOlttcCriToKo5DfXtrTDHzMM"
+    }
+  ],
   "windows_path_vectors": [
     {
       "input": "C:\\Users\\OZ\\Downloads\\",

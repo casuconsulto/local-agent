@@ -39,11 +39,20 @@ import (
 //	redirects followed.
 //
 //	POST   {base}/local-agent/relay/v1/proposals
-//	       body: proposal view (request_id, node_id, proposal,
-//	       canonical_bytes, canonical_hash, nonce_b64url,
-//	       challenge_b64url, expires_at, approval_url, rp_id, origin,
-//	       path_normalization windows|posix — the canonical path form
-//	       the page must mirror when re-canonicalizing)
+//	       body: proposal view (kind grant|update, request_id,
+//	       node_id, proposal, canonical_bytes, canonical_hash,
+//	       nonce_b64url, challenge_b64url, expires_at, approval_url,
+//	       rp_id, origin, path_normalization windows|posix — the
+//	       canonical path form the page must mirror when
+//	       re-canonicalizing grant proposals). kind update (phase
+//	       2b.2) carries the signed update object under proposal
+//	       plus flat summary fields (version, current_version, url,
+//	       zip_sha256, exe_sha256, changelog, rollback) for the page
+//	       card; proposal.kind inside the proposal object matches
+//	       the top-level kind (relay validates, absent = grant).
+//	       the relay treats both kinds identically — store,
+//	       serve by request_id, collect the signed response — and
+//	       web push on proposal is the relay's slice.
 //	       2xx = stored. relay must expire the entry at expires_at
 //	       (plus a small grace) and serve it to the approval page by
 //	       request_id. the agent re-POSTs the pending proposal (and any
@@ -56,7 +65,11 @@ import (
 //	       for it.
 //	GET    {base}/local-agent/relay/v1/proposals/{request_id}/response
 //	       404 = no answer yet. 200 = signedMessage json
-//	       (kind approval|denial). agent DELETEs the same url after
+//	       (kind approval|denial; an update approval is kind
+//	       approval carrying an update object, symmetric with a
+//	       grant approval's proposal object — the canonical
+//	       action="update" inside the signed bytes is the
+//	       authority). agent DELETEs the same url after
 //	       processing, success or refusal; the nonce is burned either
 //	       way, so redelivery is harmless but pointless.
 //	POST   {base}/local-agent/relay/v1/enrollments

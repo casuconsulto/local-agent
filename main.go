@@ -43,6 +43,8 @@ func main() {
 		err = cmdConfig(os.Args[2:])
 	case "approve":
 		err = cmdApprove(os.Args[2:])
+	case "update-helper":
+		err = cmdUpdateHelper(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println("local-agent", version)
 	case "help", "--help", "-h":
@@ -80,6 +82,7 @@ usage:
   local-agent approve notify-revoke [--config path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
+  local-agent update-helper --pending <path>   (internal: spawned by a signed self-update)
 
 the agent binds 127.0.0.1 only and is reached through tailscale serve.
 grant issuance talks to a separate loopback admin channel and needs the
@@ -116,6 +119,13 @@ func cmdServe(args []string) error {
 	}
 	defer audit.close()
 	a := newAgent(cfg, policy, audit)
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		a.exePath = exe
+	}
+	a.serveArgs = []string{"serve", "--config", cfg.configPath}
 	if a.approve.loadErr != nil {
 		// fail closed for phone approval, not for R: proposals and
 		// signed messages refuse until approvers.json is fixed locally.
@@ -137,6 +147,9 @@ func cmdServe(args []string) error {
 	}
 	fmt.Printf("local-agent %s serving mcp on http://127.0.0.1:%d/mcp (node %s, %d allow roots, mode R, admin 127.0.0.1:%d)\n",
 		version, cfg.Port, cfg.NodeName, len(policy.allowRoots), cfg.AdminPort)
+	// phase 2b.2: listeners are up; if this boot is an update target,
+	// the boot-ok marker + audit entry are the helper's health proof.
+	a.noteUpdateBoot()
 	return runServer(srv, ln)
 }
 
@@ -721,4 +734,21 @@ func cmdApproveNotifyRevoke(args []string) error {
 	}
 	fmt.Println("all push subscriptions revoked at the relay; proposals will not buzz any phone")
 	return nil
+}
+
+// cmdUpdateHelper is the detached self-update supervisor (phase
+// 2b.2), spawned by the agent after a verified signed update. it is
+// not an operator command: it reads the pending-update marker the
+// agent wrote, supervises the swap/restart, and rolls back if the
+// new binary does not prove health. see update_apply.go.
+func cmdUpdateHelper(args []string) error {
+	fs := flag.NewFlagSet("update-helper", flag.ContinueOnError)
+	pending := fs.String("pending", "", "pending-update marker path (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *pending == "" {
+		return errors.New("update-helper: --pending is required")
+	}
+	return runUpdateHelper(*pending)
 }
