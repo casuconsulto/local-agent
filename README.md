@@ -110,8 +110,9 @@ for oz to sign.
 
 tacitus asks oz in chat first, then `grant_propose` stores the exact
 scope as the single pending request (5-minute expiry, 128-bit nonce,
-rate-limited, 15-minute cooldown after a denial) and posts it to the
-relay mailbox. oz approves, narrows, or denies at
+rate-limited, denial cooldown ladder 60s/5m/15m-cap after signed
+denials) and posts it to the relay mailbox — re-posting every poll
+cycle, so a relay restart mid-proposal heals instead of stranding it. oz approves, narrows, or denies at
 `https://approve.casuconsulto.click` with a passkey; the agent verifies
 the webauthn signature itself (rpId `approve.casuconsulto.click` — the
 narrowest binding, so no sibling subdomain can ever invoke these keys;
@@ -129,14 +130,21 @@ proposals stay local and expire; nothing fails open.
 enrollment is a local ceremony, never remote:
 
 ```
-local-agent approve enroll --name phone   # elevated; one-time code + instructions
+local-agent approve enroll --name phone   # elevated; one-time code + qr + instructions
 local-agent approve list
 local-agent approve revoke phone
 local-agent approve submit --file signed-message.json   # paste fallback
+local-agent approve notify-code            # elevated; one-time push subscribe code + qr
+local-agent approve notify-revoke          # drop all push subscriptions at the relay
 ```
 
 the key cannot approve until its test signature verifies AND oz
-confirms the credential fingerprint in the local cli. canonical
+confirms the credential fingerprint in the local cli (non-yes input
+re-prompts; no/cancel/quit cancels). push notifications: `notify-code`
+registers only the code's hash with the relay (10-minute expiry, fail
+closed if the relay is unreachable); the page subscribes directly with
+the relay, so the subscription never reaches the agent and the push is
+a doorbell, not an authority. canonical
 encoding + challenge fixture vectors for the approval page live in
 `testdata/canonical-fixtures.json`; the relay interface contract is
 documented in `relay.go`.

@@ -55,6 +55,40 @@ commissioned the phone approval transport spec (section 4, "phone
 approval") ahead of phase 2 grants, so the grant build does not
 bake in a local-only issuance assumption.
 
+amended Dec 16, 2026: phase 2b.1 (agent slice; relay/page slices are
+separate work in casu-mcp and the approve repo). v0.3.1-phase2b was
+live-proven first (iphone passkey enrolled with local fingerprint
+confirmation, narrow D grant approved from the phone, delete to trash
+inside scope, outside-scope refusal), and the drill produced this fix
+list. agent changes, all in section 4: (1) the flat 15-minute denial
+cooldown is now a ladder — first signed denial 60s, repeated signed
+denials inside a rolling hour escalate 5m then 15m cap, silence/expiry
+and garbage/forged denials are free, a successful approval resets the
+ladder; (2) the agent re-posts the pending proposal and any open
+enrollment to the relay on every poll cycle (idempotent,
+answer-preserving relay-side), so a relay restart that drops its
+in-memory mailbox heals within one cycle instead of stranding the
+request until expiry; (3) the enrollment fingerprint confirmation
+re-prompts on non-yes input instead of cancelling the ceremony —
+explicit no/cancel/quit cancels, 5 bounded attempts; (4) terminal qr
+codes in the cli, stdlib-only go encoder (byte mode, ECC M, versions
+1-10, half-block rendering): `approve enroll` prints a qr of the
+enrollment url; (5) push notification subscribe codes:
+`approve notify-code` (admin channel, like enroll) mints a one-time
+code, posts only its hash + 10-minute expiry to the relay
+(`POST /local-agent/relay/v1/push/code`), prints the code plus a qr of
+`https://approve.casuconsulto.click/?notify=1` for the page to prompt
+with; `approve notify-revoke` calls
+`DELETE /local-agent/relay/v1/push/subscriptions`. relay unreachable =
+fail closed, no code shown, error says the code is not valid; both
+audited. agent release v0.3.2-phase2b1. proof level: gate tests on
+the vm (ladder escalation/cap/window/reset, fake-relay state-drop
+healing for proposal + enrollment, confirm prompt loop, qr decode
+round-trip + segno matrix cross-check at build time, notify
+hash-only/fail-closed) — the relay push routes and page subscribe
+flow are the sibling slices, and nothing here was installed on the
+Lenovo from the vm.
+
 amended Dec 15, 2026 (later night): phase 2b slice 3 (integration
 proof) is done. `integration/phase2b-proof.mjs` drives the real
 linux binary end to end — enrollment ceremony through the real cli
@@ -523,8 +557,9 @@ built shape (slice 1), the parts the design left open:
   `{"action":"deny","denial_text":...,"node_id":...,"request_id":...}`
   (sorted keys, text trimmed, max 512) — a denial is therefore as
   unforgeable as an approval, carries oz's optional text inside the
-  signed bytes, and starts the 15-minute cooldown; a forged or
-  wrong-key denial is garbage: it burns the nonce and starts nothing.
+  signed bytes, and starts the denial cooldown ladder (below); a
+  forged or wrong-key denial is garbage: it burns the nonce and
+  starts nothing.
   revoke-all canonical bytes are
   `{"action":"revoke_all","issued_at":...,"node_id":...}` signed over
   a page-generated 128-bit nonce, accepted only inside a 5-minute
@@ -543,6 +578,17 @@ built shape (slice 1), the parts the design left open:
   extends it); hard_delete cannot turn on; backups cannot turn off.
   the validated grant is what issues; the audit records both the
   signed canonical hash and the issued canonical hash.
+- denial cooldown ladder (phase 2b.1, replacing the flat 15 minutes
+  the live drill found too blunt — one accidental no locked tacitus
+  out for a quarter hour): the first signed denial in a rolling hour
+  cools proposals down for 60 seconds; repeated signed denials inside
+  the window escalate to 5 minutes, then 15 minutes, and cap there.
+  silence (proposal expiry) is free and never advances the ladder —
+  oz not being there is not oz saying no. garbage and forged denials
+  are free. a successful approval resets the ladder, and denials
+  older than the window fall off, so a fresh no an hour later starts
+  at 60s again. the denial result and audit carry the rung
+  (cooldown_seconds, denials_in_window).
 - proposal rate limit: at most 5 stored proposals per hour and at
   least 20 seconds between proposals, on top of one-pending and the
   denial cooldown. a message addressed to the pending request burns
@@ -571,7 +617,13 @@ built shape (slice 1), the parts the design left open:
   plus one caller-driven cycle on grant_propose/grant_status — which
   is how a signed revoke-all lands when nothing is pending; between
   those moments a revoke waits at the relay and grants expire on
-  their own clocks. no ambient polling. relay unreachable or
+  their own clocks. no ambient polling. the agent re-posts the
+  pending proposal and any open enrollment on every poll cycle
+  (phase 2b.1): relay storage is in-memory on purpose (restart drops
+  the mailbox = fail closed), and re-posting is what makes that
+  survivable mid-proposal — the relay side must treat the re-post as
+  idempotent and answer-preserving (storing the same request_id again
+  never drops a signed response already collected for it). relay unreachable or
   unconfigured: proposals still work locally, status stays pending
   until expiry, failure audited once per error state, never fail-open.
   a paste fallback exists locally (`approve submit --file`, admin
@@ -589,12 +641,19 @@ the bytes, approvals fail closed and loudly, never approximately.
 
 - enrollment is a local ceremony, never remote: `local-agent
   approve enroll` in an elevated local window shows a one-time
-  enrollment code / qr; oz opens the approval origin on the
-  phone, enters it, registers the passkey; the agent pins the
-  credential id and public key in config and proves the loop with
-  a test signature over a harmless fixed challenge before the key
-  can approve anything. enrollment, like token generation, is a
-  trust-root act that happens at the machine.
+  enrollment code and a terminal qr of the enrollment url (phase
+  2b.1: stdlib-only go qr encoder, byte mode, ECC M, versions 1-10,
+  half-block rendering with a 4-module quiet zone; polarity assumes
+  a dark terminal background, the url is always printed in text
+  beside it); oz opens the approval origin on the phone, enters it,
+  registers the passkey; the agent pins the credential id and public
+  key in config and proves the loop with a test signature over a
+  harmless fixed challenge before the key can approve anything.
+  the fingerprint confirmation re-prompts on non-yes input instead
+  of cancelling the ceremony (phase 2b.1): only an explicit yes
+  activates, explicit no/cancel/quit cancels, 5 bounded attempts,
+  eof cancels. enrollment, like token generation, is a trust-root
+  act that happens at the machine.
 - more than one key may be enrolled (phone plus a backup), each
   named, each independently revocable. the audit names which key
   approved.
@@ -608,6 +667,40 @@ the bytes, approvals fail closed and loudly, never approximately.
   issued still expire on their own clocks, nothing about the
   loss widens access. passkey sync across oz's own devices is
   his platform choice; the agent only ever sees public keys.
+
+#### push notification subscribe codes (phase 2b.1)
+
+a proposal only helps if oz notices it. the approval page subscribes
+to web push and the relay sends the push when a proposal lands —
+doorbell only: scope summary, expiry, approve link; the passkey
+ceremony is unchanged and the push carries no authority. the design
+question is how the page proves it may subscribe for this node.
+
+choice: a one-time code minted in the local elevated cli
+(`local-agent approve notify-code`, admin channel like enroll). the
+agent generates the code (same alphabet and normalized-hash shape as
+the enrollment code), posts only `{code_hash, expires_at}` (10
+minutes) to the relay with the relay key, and prints the code plus a
+qr of `https://approve.casuconsulto.click/?notify=1`; the page
+prompts for the code and subscribes directly with the relay.
+`local-agent approve notify-revoke` asks the relay to delete every
+subscription (`DELETE .../push/subscriptions`). both are audited;
+relay unreachable or unconfigured fails closed — no code is shown and
+the error says the code is not valid, because an unregistered code oz
+types into the page would fail there instead, confusingly.
+
+why not a passkey-signed subscribe: the relay cannot verify passkeys
+— it holds no approver keys, deliberately. the agent pins the keys;
+handing the pinned-key store to the untrusted mailbox would make the
+relay a verifier and widen what a relay compromise can do. routing
+the signed subscribe through the agent instead would deliver the
+push subscription (endpoint + keys: a standing capability to buzz
+oz's phone) to the agent and tacitus's side of the wire. the code
+pattern reuses enrollment's proven shape — hash at the relay, code
+only in the elevated window and oz's hands, short expiry, single
+purpose: the code can subscribe a phone to buzzes for 10 minutes and
+nothing else. it cannot approve, deny, enroll, or read proposals.
+the subscription itself never reaches the agent.
 
 #### hard caps the signature cannot override
 
@@ -998,6 +1091,12 @@ be written, mutations refuse (principle 6).
   and 5-minute timeout both leave R untouched; someone at the
   laptop with no phone key cannot approve; audit shows proposal,
   signature hash, key name, and outcome for every attempt.
+- **phase 2b.1 — live-drill fixes.** agent slice built Dec 16, 2026
+  (v0.3.2-phase2b1): denial cooldown ladder, relay re-post healing,
+  enroll confirm re-prompt, terminal qr codes, push subscribe codes
+  (section 4). relay push routes + page subscribe/pwa are sibling
+  slices in casu-mcp and the approve repo; integration + Lenovo
+  upgrade install follow.
 - **phase 2.5 — gated screenshot.** depends on phase 2's grant state
   and dynamic tools/list being proven by the live drill; explicitly
   not phase 1 (it is not an R tool and phase 1 compiles in no write
@@ -1126,13 +1225,14 @@ the gate is the product; tests target it first.
   `https://approve.casuconsulto.click`, rpId
   `approve.casuconsulto.click` (narrowest binding, section 4). chosen
   once and kept; renaming later means re-enrolling every key.
-- phone approval notification transport: chat message, push, or
-  both. transport is untrusted either way; this is purely which
-  buzz oz actually notices. (tacitus leans chat first — the ask
-  already happens there — push only if chat proves easy to miss.)
-- proposal expiry and denial cooldown: resolved in slice 1 at
-  5 minutes / 15 minutes as proposed, plus proposal rate limits
-  (5/hour, 20s minimum gap).
+- phone approval notification transport: resolved Dec 16, 2026 —
+  web push from the approval page (installable pwa, relay-sent on
+  proposal, doorbell only), subscribe authorized by the local cli
+  code (section 4, phase 2b.1). chat ask still happens first.
+- proposal expiry and denial cooldown: expiry resolved in slice 1
+  at 5 minutes; the flat 15-minute denial cooldown was replaced in
+  phase 2b.1 by the 60s/5m/15m-cap ladder (section 4), plus proposal
+  rate limits (5/hour, 20s minimum gap).
 - backup key: enroll a second key at the ceremony (another
   device, a hardware key) or accept local-only recovery if the
   phone is lost?
