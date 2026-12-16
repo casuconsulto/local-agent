@@ -41,7 +41,9 @@ import (
 //	POST   {base}/local-agent/relay/v1/proposals
 //	       body: proposal view (request_id, node_id, proposal,
 //	       canonical_bytes, canonical_hash, nonce_b64url,
-//	       challenge_b64url, expires_at, approval_url, rp_id, origin)
+//	       challenge_b64url, expires_at, approval_url, rp_id, origin,
+//	       path_normalization windows|posix — the canonical path form
+//	       the page must mirror when re-canonicalizing)
 //	       2xx = stored. relay must expire the entry at expires_at
 //	       (plus a small grace) and serve it to the approval page by
 //	       request_id.

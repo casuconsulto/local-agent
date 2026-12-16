@@ -55,6 +55,45 @@ commissioned the phone approval transport spec (section 4, "phone
 approval") ahead of phase 2 grants, so the grant build does not
 bake in a local-only issuance assumption.
 
+amended Dec 15, 2026 (later night): phase 2b slice 3 (integration
+proof) is done. `integration/phase2b-proof.mjs` drives the real
+linux binary end to end — enrollment ceremony through the real cli
+(one-time code, attestation, test signature, fingerprint confirmed
+locally), narrow D proposal approved through the approve page's real
+app.js running headless under a DOM shim, delete inside scope to
+trash, delete outside scope refused, exact replay and cross-proposal
+replay refused, scope-edited-after-signing refused, signed
+revoke-all collected on a grant_status cycle (tools vanish, mode R),
+signed denial + 15-minute cooldown, audit chain verified (71
+entries) — 50/50 checks. labels, honestly: the authenticator is a
+generated ES256 keypair constructing real webauthn byte shapes
+(attestation fmt none, origin https://approve.casuconsulto.click,
+rpIdHash approve.casuconsulto.click, UP+UV, advancing sign counts),
+NOT a phone passkey ceremony; the relay is a local fake implementing
+the documented contract, NOT the prod relay; the page logic ran
+headless, NOT a prod deploy and NOT a browser. one integration bug
+found and fixed: the page hardcoded windows path normalization
+(lowercase), so a linux agent's mixed-case canonical paths failed
+page re-canonicalization and proposals refused to render
+(fail-closed, but unusable; the future linux node would never have
+approved). the agent now declares `path_normalization`
+(windows|posix) in the proposal payload and the page mirrors it;
+windows canonical bytes unchanged. agent release v0.3.1-phase2b.
+still owed, in order: (1) approve page prod deploy to
+approve.casuconsulto.click — blocked on oz's plain go-ahead (an
+execution-risk flag on the slice 2 repo-creation step said do not
+deploy that content without it; not overridden); (2) upgrade install
+on the Lenovo to v0.3.1-phase2b, hash-verified; (3) relay key swap:
+installer/config ensure prints the agent's relay key once, oz hands
+it to tacitus, box .env LOCAL_AGENT_RELAY_KEY replaced + casu-mcp
+restart + probe (until then the box placeholder key means the real
+agent cannot use the mailbox); (4) enrollment ceremony on oz's
+iphone with local fingerprint confirmation; (5) live drill: narrow
+D grant on Downloads\la-drill approved from the phone away from the
+laptop, delete to trash, outside refusal, signed revoke-all or
+expiry, audit verify. no real passkey has enrolled or signed yet;
+nothing in slice 3 changes that.
+
 amended Dec 15, 2026 (night): phase 2b slice 2 (approval page +
 relay) is built. relay: casu-mcp module (casu_mcp/relay.py) at
 https://mcp.casuconsulto.click/local-agent/relay/v1/* — the agent's
