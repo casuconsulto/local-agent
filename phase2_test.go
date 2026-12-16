@@ -169,7 +169,7 @@ func TestGrantHardCaps(t *testing.T) {
 func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	rig := newTestRig(t)
 	if names := rig.toolNames(t); len(names) != 12 {
-		t.Fatalf("R mode lists %d tools, want 11 (9 reads + propose/status)", len(names))
+		t.Fatalf("R mode lists %d tools, want 12 (9 reads + propose/status/update_propose)", len(names))
 	}
 	g := rig.issue(t, grantRequest{Verbs: []string{"U"}, Paths: []string{rig.root}})
 	names := rig.toolNames(t)
@@ -202,7 +202,7 @@ func TestDynamicToolsListVerbSeparation(t *testing.T) {
 	// revoke-all returns to R
 	rig.agent.grants.revokeAll()
 	if names := rig.toolNames(t); len(names) != 12 {
-		t.Fatalf("after revoke-all lists %d tools, want 11", len(names))
+		t.Fatalf("after revoke-all lists %d tools, want 12", len(names))
 	}
 }
 
@@ -240,7 +240,7 @@ func TestExpiryAndRestartToR(t *testing.T) {
 	rig.issue(t, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}})
 	restarted := newAgent(rig.agent.cfg, rig.agent.policy, rig.agent.audit)
 	if got := len(restarted.listTools()); got != 12 {
-		t.Fatalf("restarted agent lists %d tools, want 11 (R)", got)
+		t.Fatalf("restarted agent lists %d tools, want 12 (R)", got)
 	}
 	if restarted.mode() != "R" {
 		t.Fatal("restarted agent not in R mode")
@@ -463,7 +463,7 @@ func TestAuditFailureBlocksMutation(t *testing.T) {
 	if resp.OK {
 		t.Fatal("grant issued despite audit failure")
 	}
-	if names := rig.agent.listTools(); len(names) != 13 { // 11 always + C tools from first grant
+	if names := rig.agent.listTools(); len(names) != 14 { // 12 always + C tools from first grant
 		t.Fatalf("failed issuance left grant state behind: %d tools", len(names))
 	}
 }
