@@ -55,6 +55,34 @@ commissioned the phone approval transport spec (section 4, "phone
 approval") ahead of phase 2 grants, so the grant build does not
 bake in a local-only issuance assumption.
 
+amended Dec 15, 2026 (night): phase 2b slice 2 (approval page +
+relay) is built. relay: casu-mcp module (casu_mcp/relay.py) at
+https://mcp.casuconsulto.click/local-agent/relay/v1/* — the agent's
+default relay_base_url was already that host, so no agent code change
+and no dist/release rebuild; v0.3.0-phase2b stands. agent routes take
+the bearer relay key (LOCAL_AGENT_RELAY_KEY in the box .env, generated
+once by casu-mcp deploy.sh, preserved across deploys); page routes are
+unguessable-id + rate-limited + ttl/size-capped, cors pinned to the
+approval origin, no listing; storage in-memory on purpose (restart
+drops the mailbox = fail closed). deployed to the box and verified by
+curl round-trips against the public url: proposal/enrollment/
+revocation post-fetch-answer-collect-delete, wrong key 401, expired
+refused. approval page: repo ozmos343/approve (~/workspace/vercel-apps/
+approve), static, mobile-first, system fonts; renders from canonical
+bytes with hash/challenge/re-canonicalization cross-checks, narrowing
+ui re-canonicalizes and signs narrowed bytes, enrollment by link or
+bare-page code lookup, signed revoke-all; canonical byte parity proven
+against testdata/canonical-fixtures.json by node tests in the page
+repo. key provisioning: the box-generated relay key is a placeholder —
+at install-upgrade the agent generates its own key and prints it once;
+that value replaces LOCAL_AGENT_RELAY_KEY in the box .env + casu-mcp
+restart, and only then can the real agent use the mailbox. NOT yet
+proven: page prod deploy to approve.casuconsulto.click (wildcard dns
+already routes to vercel; project + domain + upload remain), and no
+real phone passkey has enrolled or signed — curl round-trips are not
+a webauthn ceremony. enrollment + first approval on oz's iphone, with
+local fingerprint confirmation, is the remaining proof.
+
 amended Dec 15, 2026 (later evening): phase 2b slice 1 (agent core)
 is built: grant_propose/grant_status tools (R is now 11 tools: 9 reads
 + propose/status, which expose and issue nothing), hand-rolled CBOR +
@@ -917,8 +945,10 @@ be written, mutations refuse (principle 6).
   2026: proposal tools, pending-request state, passkey enrollment
   ceremony, signature verification, denial/cooldown, signed
   revoke-all, relay client against the documented contract, fixture
-  vectors. slice 2 (approval page + relay server) not yet built, so
-  the live prove below is still owed in full. proposal tool, pending-request
+  vectors. slice 2 (approval page + relay server) built Dec 15, 2026
+  night: relay live in casu-mcp and curl-verified, page repo
+  ozmos343/approve with fixture byte-parity tests; page prod deploy
+  and the real-passkey live prove below are still owed. proposal tool, pending-request
   state, passkey enrollment ceremony, approval page under
   casuconsulto.click, untrusted relay mailbox (casu-mcp polling
   shape), signature verification against pinned public keys,
