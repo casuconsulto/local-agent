@@ -46,7 +46,14 @@ import (
 //	       the page must mirror when re-canonicalizing)
 //	       2xx = stored. relay must expire the entry at expires_at
 //	       (plus a small grace) and serve it to the approval page by
-//	       request_id.
+//	       request_id. the agent re-POSTs the pending proposal (and any
+//	       open enrollment) on EVERY poll cycle (phase 2b.1): the relay
+//	       store is in-memory, so a relay restart mid-proposal used to
+//	       strand the request until expiry; re-posting heals it within
+//	       one cycle. relay-side the re-post must be idempotent and
+//	       answer-preserving: storing the same request_id again must
+//	       not drop or overwrite a signed response already collected
+//	       for it.
 //	GET    {base}/local-agent/relay/v1/proposals/{request_id}/response
 //	       404 = no answer yet. 200 = signedMessage json
 //	       (kind approval|denial). agent DELETEs the same url after
@@ -178,12 +185,16 @@ func (a *agent) relayNeedsPolling() bool {
 type relayWork struct {
 	proposalPayload   map[string]any
 	proposalID        string
-	proposalPosted    bool
 	enrollmentPayload map[string]any
 	enrollmentID      string
-	enrollmentPosted  bool
 }
 
+// snapshotRelayWork captures what this cycle must (re-)post and poll.
+// payloads are rebuilt every cycle on purpose (phase 2b.1): re-posting
+// the pending proposal / open enrollment each cycle is what heals a
+// relay restart that dropped its in-memory mailbox mid-flight. the
+// payload is a few hundred bytes every poll interval, only while
+// something is pending — cheaper than a stranded proposal.
 func (a *agent) snapshotRelayWork() relayWork {
 	s := a.approve
 	s.mu.Lock()
@@ -193,28 +204,13 @@ func (a *agent) snapshotRelayWork() relayWork {
 	var w relayWork
 	if s.pending != nil {
 		w.proposalID = s.pending.requestID
-		w.proposalPosted = s.pending.relayOK
-		if !w.proposalPosted {
-			w.proposalPayload = a.proposalViewLocked(s.pending)
-		}
+		w.proposalPayload = a.proposalViewLocked(s.pending)
 	}
 	if s.enrollment != nil && s.enrollment.state == "open" && now.Before(s.enrollment.expiresAt) {
 		w.enrollmentID = s.enrollment.id
-		w.enrollmentPosted = s.enrollment.relayOK
+		w.enrollmentPayload = a.enrollmentRelayPayloadLocked()
 	}
 	return w
-}
-
-func (a *agent) markRelayPosted(proposalID, enrollmentID string) {
-	s := a.approve
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if proposalID != "" && s.pending != nil && s.pending.requestID == proposalID {
-		s.pending.relayOK = true
-	}
-	if enrollmentID != "" && s.enrollment != nil && s.enrollment.id == enrollmentID {
-		s.enrollment.relayOK = true
-	}
 }
 
 // noteError audits relay failures on state change only, so a down relay
@@ -291,13 +287,13 @@ func (r *relayClient) cycle() {
 	}
 
 	if work.proposalPayload != nil {
+		// re-post every cycle: idempotent, answer-preserving relay-side;
+		// heals a relay restart that dropped the mailbox (phase 2b.1).
 		status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", work.proposalPayload)
 		if err != nil {
 			note(fmt.Errorf("post proposal: %w", err))
 		} else if status/100 != 2 {
 			note(fmt.Errorf("post proposal: relay http %d", status))
-		} else {
-			a.markRelayPosted(work.proposalID, "")
 		}
 	}
 	if work.proposalID != "" {
@@ -329,16 +325,13 @@ func (r *relayClient) cycle() {
 			r.do(http.MethodDelete, path, nil) // ack, best effort
 		}
 	}
-	if work.enrollmentID != "" && !work.enrollmentPosted {
-		if payload := a.enrollmentRelayPayload(); payload != nil {
-			status, _, err := r.do(http.MethodPost, relayPathPrefix+"/enrollments", payload)
-			if err != nil {
-				note(fmt.Errorf("post enrollment: %w", err))
-			} else if status/100 != 2 {
-				note(fmt.Errorf("post enrollment: relay http %d", status))
-			} else {
-				a.markRelayPosted("", work.enrollmentID)
-			}
+	if work.enrollmentPayload != nil {
+		// re-post every cycle, same healing contract as proposals.
+		status, _, err := r.do(http.MethodPost, relayPathPrefix+"/enrollments", work.enrollmentPayload)
+		if err != nil {
+			note(fmt.Errorf("post enrollment: %w", err))
+		} else if status/100 != 2 {
+			note(fmt.Errorf("post enrollment: relay http %d", status))
 		}
 	}
 	if work.enrollmentID != "" {

@@ -219,7 +219,6 @@ type pendingProposal struct {
 	grant     *grant // provisional: issued only if oz signs this scope (or a narrowing)
 	nonce     []byte
 	expiresAt time.Time
-	relayOK   bool // proposal payload accepted by the relay
 }
 
 type proposalOutcome struct {
@@ -244,7 +243,6 @@ type enrollmentSession struct {
 	key         *coseKey
 	signCount   uint32
 	fingerprint string
-	relayOK     bool
 }
 
 type approveState struct {
@@ -1193,7 +1191,13 @@ func (a *agent) enrollmentRelayPayload() map[string]any {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e := s.enrollment
+	return a.enrollmentRelayPayloadLocked()
+}
+
+// enrollmentRelayPayloadLocked is enrollmentRelayPayload with the
+// approve lock already held (relay work snapshot).
+func (a *agent) enrollmentRelayPayloadLocked() map[string]any {
+	e := a.approve.enrollment
 	if e == nil || e.state != "open" {
 		return nil
 	}

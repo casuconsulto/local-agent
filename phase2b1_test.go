@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -111,4 +112,112 @@ func TestDenialLadderSilenceAndGarbageFree(t *testing.T) {
 	if result["cooldown_seconds"] != int64(60) {
 		t.Fatalf("cooldown after silence+garbage = %v, want 60 (ladder untouched)", result["cooldown_seconds"])
 	}
+}
+
+// the agent re-posts the pending proposal and the open enrollment on
+// every poll cycle, so a relay restart that drops its in-memory
+// mailbox heals within one cycle instead of stranding the request.
+func TestRelayRepostHealsRestart(t *testing.T) {
+	fake := newFakeRelay()
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+	rig := newRelayRig(t, srv.URL)
+	rig.agent.relay.interval = time.Hour // drive cycles by hand
+	auth := newTestAuthenticator(t, coseAlgES256)
+	enrollKey(t, rig, auth, "phone")
+
+	view := propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 600, Reason: "repost drill"})
+	requestID := view["request_id"].(string)
+	// cycle() is TryLock-guarded against the poller goroutine, so drive
+	// it until it lands rather than assuming one call ran.
+	driveUntil := func(what string, cond func() bool) {
+		waitFor(t, what, func() bool {
+			rig.agent.relay.cycle()
+			return cond()
+		})
+	}
+	driveUntil("proposal posted", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		_, stored := fake.proposals[requestID]
+		return stored
+	})
+	fake.mu.Lock()
+	posts := fake.proposalPosts
+	fake.mu.Unlock()
+
+	// relay restart: mailbox gone. the next cycle re-posts it.
+	fake.dropState()
+	driveUntil("proposal re-posted after relay state drop", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		_, restored := fake.proposals[requestID]
+		return restored
+	})
+	fake.mu.Lock()
+	postsAfter := fake.proposalPosts
+	fake.mu.Unlock()
+	if postsAfter <= posts {
+		t.Fatalf("proposal posts did not increase: %d -> %d", posts, postsAfter)
+	}
+
+	// answer-preserving: a signed answer already at the relay survives
+	// the re-post in the same cycle that collects it.
+	signed := cloneGrant(rig.agent.approve.pending.grant)
+	fake.mu.Lock()
+	fake.responses[requestID] = approvalMessage(t, rig, auth, signed)
+	fake.mu.Unlock()
+	fake.dropState() // proposal side dropped again; answer remains
+	driveUntil("approval collected after re-post", func() bool {
+		return rig.agent.proposalStatus(requestID)["status"] == "approved"
+	})
+	if st := rig.agent.proposalStatus(requestID); st["status"] != "approved" {
+		t.Fatalf("status after re-post + collect: %v, want approved", st)
+	}
+}
+
+func TestRelayRepostEnrollmentHealsRestart(t *testing.T) {
+	fake := newFakeRelay()
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+	rig := newRelayRig(t, srv.URL)
+	rig.agent.relay.interval = time.Hour
+
+	info, err := rig.agent.startEnrollment("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveUntil := func(what string, cond func() bool) {
+		waitFor(t, what, func() bool {
+			rig.agent.relay.cycle()
+			return cond()
+		})
+	}
+	driveUntil("enrollment posted", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		_, stored := fake.enrollments[info.EnrollmentID]
+		return stored
+	})
+	fake.dropState()
+	driveUntil("enrollment re-posted after relay state drop", func() bool {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		_, restored := fake.enrollments[info.EnrollmentID]
+		return restored
+	})
+	fake.mu.Lock()
+	payload, restored := fake.enrollments[info.EnrollmentID]
+	posts := fake.enrollmentPosts
+	fake.mu.Unlock()
+	if !restored {
+		t.Fatal("enrollment not re-posted after relay state drop")
+	}
+	if posts < 2 {
+		t.Fatalf("enrollment posts = %d, want re-posts", posts)
+	}
+	if payload["code_hash"] == "" || payload["code"] != nil {
+		t.Fatalf("re-posted enrollment payload leaks or lacks code hash: %v", payload)
+	}
+	rig.agent.cancelEnrollment()
 }

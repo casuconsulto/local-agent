@@ -638,6 +638,25 @@ type fakeRelay struct {
 	gets         int
 	proposalSeen chan string
 	enrollSeen   chan string
+	// phase 2b.1: re-post counting + state-drop simulation + push routes
+	proposalPosts   int
+	enrollmentPosts int
+	pushCodeHash    string
+	pushCodeExpiry  string
+	pushCodePosts   int
+	pushRevokes     int
+	pushStatus      int // forced http status for push routes; 0 = behave
+}
+
+// dropState simulates a relay restart: the in-memory mailbox (proposals
+// and enrollments) vanishes. collected responses are dropped too in the
+// real thing; tests that check answer-preservation drop only the
+// proposal side, which is the part the agent can heal by re-posting.
+func (f *fakeRelay) dropState() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.proposals = map[string]map[string]any{}
+	f.enrollments = map[string]map[string]any{}
 }
 
 func newFakeRelay() *fakeRelay {
@@ -660,8 +679,14 @@ func (f *fakeRelay) handler() http.Handler {
 			var body map[string]any
 			json.NewDecoder(r.Body).Decode(&body)
 			id := body["request_id"].(string)
+			// idempotent + answer-preserving: re-posting a request_id
+			// never touches a response already collected for it.
 			f.proposals[id] = body
-			f.proposalSeen <- id
+			f.proposalPosts++
+			select {
+			case f.proposalSeen <- id:
+			default: // re-posts every cycle must not block the handler
+			}
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodGet && len(parts) == 3 && parts[0] == "proposals" && parts[2] == "response":
 			f.gets++
@@ -679,7 +704,11 @@ func (f *fakeRelay) handler() http.Handler {
 			json.NewDecoder(r.Body).Decode(&body)
 			id := body["enrollment_id"].(string)
 			f.enrollments[id] = body
-			f.enrollSeen <- id
+			f.enrollmentPosts++
+			select {
+			case f.enrollSeen <- id:
+			default:
+			}
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodGet && len(parts) == 3 && parts[0] == "enrollments" && parts[2] == "response":
 			f.gets++
