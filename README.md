@@ -28,9 +28,22 @@ deploy (awaiting oz's plain go-ahead), the Lenovo upgrade install,
 the relay key swap (box holds a placeholder until the agent's printed
 key replaces it), enrollment of a real phone passkey, and the live
 drill. exec and screenshot do not exist in this build. in R mode `tools/list` returns
-the 9 read tools plus `grant_propose`/`grant_status` (11; a proposal
-exposes and issues nothing), and calling a write tool by name refuses
-and audits.
+the 9 read tools plus `grant_propose`/`grant_status`/`update_propose`
+(12; a proposal exposes and issues nothing), and calling a write tool
+by name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
+self-update: tacitus proposes an exact github release (version, url,
+zip + exe sha256, changelog), oz approves or denies by passkey, and
+only then does the agent download, verify both hashes, safe-extract,
+rename-swap the exe, and restart under a detached helper that rolls
+back to the previous binary if the new one does not prove health.
+hard caps pin the url to this repo's releases with the tag naming the
+version, require a newer version unless explicitly rollback-flagged
+(equal/older, labeled on the page), and share the one-pending slot,
+denial cooldown ladder, and rate limits with grant proposals.
+`grant_status` reports both kinds. oz's one-time elevated install of
+this version bootstraps the acls the swap needs; the same-version
+rollback-flagged reinstall is the first drill. spec section 4 has the
+full design.
 
 ## how it fits together
 
@@ -62,7 +75,8 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 | `service_list` | os services and state |
 | `diagnose` | fixed catalog: `disk_suspects`, `recent_large_files`, `listening_ports` |
 | `grant_propose` | propose an exact grant scope for oz's phone approval; exposes/issues nothing |
-| `grant_status` | pending / approved / denied (+ oz's text) / expired for a proposal |
+| `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant or update proposal (result carries `kind`) |
+| `update_propose` | propose an exact self-update release for oz's phone approval; exposes/issues/downloads nothing |
 
 `diagnose` is where "run a command" lives in R mode: pre-vetted,
 fixed-argv diagnostics. no caller-supplied argv, no shell, ever, in

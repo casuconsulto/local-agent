@@ -1,4 +1,4 @@
-# local-agent installer (windows), phase 2b slice 1. pure ascii on purpose:
+# local-agent installer (windows), phase 2b.2. pure ascii on purpose:
 # powershell 5.1 reads bom-less scripts as ansi and chokes on utf-8 dashes.
 #
 # what it does, idempotently:
@@ -33,6 +33,12 @@
 # relay server can be configured with it. it is not an approval credential:
 # approvals are passkey signatures the agent verifies itself. enroll a key
 # after install with: local-agent.exe approve enroll --name phone
+# phase 2b.2 signed self-update: this elevated install is the bootstrap.
+# it grants the service modify on local-agent.exe itself and creates the
+# updates staging dir with the same acl, so a phone-approved update can
+# rename-swap the exe and restart via the service failure actions below.
+# config.json stays read-only for the service; update never touches it.
+# every update after this one can be approved from the phone.
 
 param(
     [string]$ExePath = (Join-Path $PSScriptRoot "local-agent.exe"),
@@ -87,6 +93,7 @@ if ($svc -and $svc.Status -ne "Stopped") {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "trash") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "updates") | Out-Null
 if ((Resolve-Path $ExePath).Path -ne $DestExe) {
     Copy-Item $ExePath $DestExe -Force
 }
@@ -141,6 +148,15 @@ if (-not $svc) {
 # read-only for the service, everything else SYSTEM + Administrators only.
 & icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
 & icacls $ConfigPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:R" | Out-Null
+# phase 2b.2: the exe's own acl, explicitly. the swap renames the running
+# exe aside and renames the staged exe into place; that needs modify
+# (incl. delete) on the exe file itself, and the exe was copied before
+# the dir acl above was set, so do not rely on inheritance propagation.
+# updates staging gets the same explicit grant. nothing else widens:
+# config stays read-only, no scm rights are granted to the service
+# account (the restart trigger is the failure actions, not sc start).
+& icacls $DestExe /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:M" | Out-Null
+& icacls (Join-Path $InstallDir "updates") /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
 
 # the virtual service account needs modify on the allow roots: phase 2a
 # write tools create/update/delete inside granted scopes there. this is
@@ -194,6 +210,10 @@ Write-Host "     $DestExe revoke-all"
 Write-Host "5. enroll your phone passkey for approvals (elevated powershell):"
 Write-Host "     $DestExe approve enroll --name phone"
 Write-Host "     $DestExe approve list"
+Write-Host "self-update: tacitus proposes a release, you approve version + hashes"
+Write-Host "             on the phone; the agent swaps under helper supervision"
+Write-Host "             and rolls back if the new binary fails health. manual"
+Write-Host "             upgrade via this installer always remains available."
 Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
 Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
 Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"
