@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -220,4 +223,51 @@ func TestRelayRepostEnrollmentHealsRestart(t *testing.T) {
 		t.Fatalf("re-posted enrollment payload leaks or lacks code hash: %v", payload)
 	}
 	rig.agent.cancelEnrollment()
+}
+
+// enroll confirm: non-yes input re-prompts instead of cancelling the
+// ceremony; explicit cancel words cancel; attempts are bounded.
+func TestConfirmPrompt(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{"yes", "yes\n", true},
+		{"yes no newline", "yes", true},
+		{"case and space", "  YES \n", true},
+		{"typo then yes", "yse\nyes\n", true},
+		{"enter then yes", "\nyes\n", true},
+		{"y is not yes, then yes", "y\nyes\n", true},
+		{"no cancels", "no\nyes\n", false},
+		{"cancel cancels", "cancel\nyes\n", false},
+		{"quit cancels", " Quit \nyes\n", false},
+		{"garbage then no", "huh\nno\n", false},
+		{"eof cancels", "", false},
+		{"garbage eof cancels", "huh", false},
+		{"four misses then yes", "a\nb\nc\nd\nyes\n", true},
+		{"five misses cancel", "a\nb\nc\nd\ne\nyes\n", false},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		got := confirmPrompt(bufio.NewReader(strings.NewReader(tc.input)), &out, "phone")
+		if got != tc.want {
+			t.Fatalf("%s: confirmPrompt(%q) = %v, want %v (out: %q)", tc.name, tc.input, got, tc.want, out.String())
+		}
+	}
+	// cancel word stops immediately: exactly one prompt, the trailing
+	// yes is never read as confirmation
+	var out bytes.Buffer
+	if confirmPrompt(bufio.NewReader(strings.NewReader("no\nyes\n")), &out, "phone") {
+		t.Fatal("no followed by yes confirmed")
+	}
+	if n := strings.Count(out.String(), "type yes"); n != 1 {
+		t.Fatalf("prompts after immediate cancel = %d, want 1", n)
+	}
+	// re-prompt tells oz the key is not activated yet
+	out.Reset()
+	confirmPrompt(bufio.NewReader(strings.NewReader("yse\nyes\n")), &out, "phone")
+	if !strings.Contains(out.String(), "not a yes") {
+		t.Fatalf("re-prompt output missing guidance: %q", out.String())
+	}
 }

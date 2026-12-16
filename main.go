@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -530,10 +531,8 @@ func cmdApproveEnroll(args []string) error {
 		case "test_verified":
 			fmt.Printf("\nattestation + test signature verified.\n")
 			fmt.Printf("credential fingerprint: %s\n", resp.Enrollment.Fingerprint)
-			fmt.Printf("confirm this is your phone's key. type yes to activate approver %q: ", info.Name)
-			reader := bufio.NewReader(os.Stdin)
-			answer, _ := reader.ReadString('\n')
-			if strings.TrimSpace(strings.ToLower(answer)) != "yes" {
+			fmt.Println("confirm this is your phone's key.")
+			if !confirmPrompt(bufio.NewReader(os.Stdin), os.Stdout, info.Name) {
 				adminCall(cfg, adminRequest{Op: "approve_enroll_cancel"})
 				return errors.New("not confirmed; enrollment cancelled, key not activated")
 			}
@@ -553,6 +552,36 @@ func cmdApproveEnroll(args []string) error {
 			return errors.New("enrollment timed out; ceremony cancelled")
 		}
 	}
+}
+
+// confirmPrompt is the enrollment fingerprint confirmation loop (phase
+// 2b.1). only an explicit "yes" activates the key; explicit cancel
+// words (no/cancel/quit) cancel immediately; anything else — a typo, a
+// stray enter, "y" — re-prompts instead of cancelling the whole
+// ceremony, up to a bounded number of attempts. eof cancels. the bound
+// keeps a stuck or scripted stdin from spinning forever, and the
+// ceremony itself expires agent-side regardless.
+const confirmMaxAttempts = 5
+
+func confirmPrompt(in *bufio.Reader, out io.Writer, name string) bool {
+	for attempt := 1; attempt <= confirmMaxAttempts; attempt++ {
+		fmt.Fprintf(out, "type yes to activate approver %q (no/cancel/quit to cancel): ", name)
+		answer, err := in.ReadString('\n')
+		switch strings.TrimSpace(strings.ToLower(answer)) {
+		case "yes":
+			return true
+		case "no", "cancel", "quit":
+			return false
+		}
+		if err != nil { // eof or read failure with no usable answer
+			return false
+		}
+		if attempt < confirmMaxAttempts {
+			fmt.Fprintf(out, "not a yes; the key is not activated yet. %d attempt(s) left.\n", confirmMaxAttempts-attempt)
+		}
+	}
+	fmt.Fprintln(out, "too many non-yes answers; cancelling.")
+	return false
 }
 
 func cmdApproveList(args []string) error {
