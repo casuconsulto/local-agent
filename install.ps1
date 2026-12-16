@@ -1,4 +1,4 @@
-# local-agent installer (windows), phase 2a. pure ascii on purpose:
+# local-agent installer (windows), phase 2b slice 1. pure ascii on purpose:
 # powershell 5.1 reads bom-less scripts as ansi and chokes on utf-8 dashes.
 #
 # what it does, idempotently:
@@ -22,11 +22,17 @@
 # run from an elevated powershell:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #
-# re-running upgrades the exe in place and preserves config, token, audit.
+# re-running upgrades the exe in place and preserves config, token, audit,
+# and approvers.json (pinned phone-approval passkeys, phase 2b).
 # upgrade from phase 1: stop service, replace exe, record profile_root,
 # widen allow-root acls from read to modify, restart. token is NOT rotated
 # unless -RotateToken; live grants do not survive the restart (by design,
 # grants are memory-only and restart returns to R).
+# phase 2b: config ensure also generates the relay key (phone-approval
+# mailbox credential) into config when missing and prints it once so the
+# relay server can be configured with it. it is not an approval credential:
+# approvals are passkey signatures the agent verifies itself. enroll a key
+# after install with: local-agent.exe approve enroll --name phone
 
 param(
     [string]$ExePath = (Join-Path $PSScriptRoot "local-agent.exe"),
@@ -104,11 +110,13 @@ if (-not (Test-Path $ConfigPath)) {
     Write-Host ""
 } else {
     Write-Host "existing config preserved (use -RotateToken to replace the token)"
-    # upgrade: record profile_root if the config predates it (phase 1
-    # configs do). token, allow roots, and audit settings are untouched.
-    & $DestExe config ensure --config $ConfigPath --profile-root $env:USERPROFILE
-    if ($LASTEXITCODE -ne 0) { throw "config ensure failed" }
 }
+# config ensure on every path (first install, rotate, upgrade): records
+# profile_root if the config predates it, generates the phase 2b relay
+# key when missing (printed once, configure the relay with it). token,
+# allow roots, audit settings, and approvers.json are untouched.
+& $DestExe config ensure --config $ConfigPath --profile-root $env:USERPROFILE
+if ($LASTEXITCODE -ne 0) { throw "config ensure failed" }
 
 # register or update the service FIRST: the virtual account
 # NT SERVICE\local-agent has no sid to map until the service exists, so
@@ -126,7 +134,7 @@ if (-not $svc) {
     & sc.exe config $ServiceName binPath= $binPath start= auto obj= $ServiceAccount | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
 }
-& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under narrow expiring local grants (phase 2a)" | Out-Null
+& sc.exe description $ServiceName "gated local harness: read-only by default, C/U/D only under narrow expiring grants (local cli or signed phone approval, phase 2b)" | Out-Null
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/60000 | Out-Null
 
 # acls: config dir readable/writable by the service (audit), config file
@@ -183,6 +191,9 @@ Write-Host "   the admin token file is administrators-only by acl):"
 Write-Host "     $DestExe grant --verbs D --path <scratch-dir> --ttl 5m --reason 'drill'"
 Write-Host "     $DestExe grants"
 Write-Host "     $DestExe revoke-all"
+Write-Host "5. enroll your phone passkey for approvals (elevated powershell):"
+Write-Host "     $DestExe approve enroll --name phone"
+Write-Host "     $DestExe approve list"
 Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
 Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
 Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"

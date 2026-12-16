@@ -3,24 +3,30 @@
 gated local harness: an MCP agent that runs on oz's own machine and
 lets tacitus inspect it — read-only by default, with create/update/
 delete tools exposed only under short-lived, path-scoped grants that
-oz issues locally. the agent cannot escalate itself.
+oz issues locally or approves from his phone with a passkey signature.
+the agent cannot escalate itself.
 
 spec: [SPEC.md](SPEC.md) (v0, Dec 14, 2026, amended since). phase 0 is
 ssh bootstrap over tailscale; phase 1 is the read-only agent (installed
 and proven live on the Lenovo Dec 15, 2026); phase 2a adds grants and
-C/U/D file tools with local issuance; phone approval is phase 2b.
+C/U/D file tools with local issuance; phase 2b slice 1 is the phone-
+approval agent core (proposal tools, webauthn verification, enrollment
+ceremony, relay client). slice 2 is the approval page + relay server.
 
 ## status
 
-phase 1 (R-only) is installed and proven live on the Lenovo. phase 2a
-(grants + C/U/D file tools, local issuance) is built and tested on the
-vm — 24 tests including the spec section 11 gate subset, plus a linux
-end-to-end smoke through the real binary and cli. the live drill on
-the Lenovo (upgrade install, oz-issued grant, scratch-dir delete,
-expiry, audit arc) is still owed; nothing here claims it. exec and
+phase 1 (R-only) is installed and proven live on the Lenovo, and phase
+2a (grants + C/U/D file tools, local issuance) is live-drilled there.
+phase 2b slice 1 (phone-approval agent core) is built and tested on
+the vm — proposal/denial/revoke/enrollment/relay gate tests with
+generated passkey-shaped authenticators and a fake relay, plus
+canonical fixture vectors for slice 2's approval page. NOT yet proven:
+the approval page and relay server (slice 2, not built), a real phone
+passkey ceremony, and the upgrade install on the Lenovo. exec and
 screenshot do not exist in this build. in R mode `tools/list` returns
-exactly the 9 read tools, and calling a write tool by name refuses and
-audits.
+the 9 read tools plus `grant_propose`/`grant_status` (11; a proposal
+exposes and issues nothing), and calling a write tool by name refuses
+and audits.
 
 ## how it fits together
 
@@ -51,6 +57,8 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 | `process_list` | by memory desc; command lines omitted |
 | `service_list` | os services and state |
 | `diagnose` | fixed catalog: `disk_suspects`, `recent_large_files`, `listening_ports` |
+| `grant_propose` | propose an exact grant scope for oz's phone approval; exposes/issues nothing |
+| `grant_status` | pending / approved / denied (+ oz's text) / expired for a proposal |
 
 `diagnose` is where "run a command" lives in R mode: pre-vetted,
 fixed-argv diagnostics. no caller-supplied argv, no shell, ever, in
@@ -91,7 +99,43 @@ from `tools/list`. issuance talks to a loopback admin channel
 authenticated by an admin token file in the config dir — on windows
 that means an elevated powershell, because the config dir acl is
 SYSTEM/Administrators/service only. there is no MCP tool that issues,
-extends, or widens a grant.
+extends, or widens a grant: `grant_propose` only records an exact scope
+for oz to sign.
+
+## phone approval (phase 2b slice 1)
+
+tacitus asks oz in chat first, then `grant_propose` stores the exact
+scope as the single pending request (5-minute expiry, 128-bit nonce,
+rate-limited, 15-minute cooldown after a denial) and posts it to the
+relay mailbox. oz approves, narrows, or denies at
+`https://approve.casuconsulto.click` with a passkey; the agent verifies
+the webauthn signature itself (rpId `approve.casuconsulto.click` — the
+narrowest binding, so no sibling subdomain can ever invoke these keys;
+UV required; ES256/EdDSA/RS256) against pinned public keys in
+`approvers.json`, re-validates the signed scope against the hard caps,
+and only then issues, with `issued_by: oz-phone-passkey`. the nonce
+burns on approve, deny, and garbage alike. signed denial carries oz's
+optional text; signed revoke-all kills live grants and the pending
+request; signed enroll/widen/extend refuse. the relay is untrusted and
+polled outbound only while a proposal is pending or enrollment is open
+(plus one caller-driven cycle on `grant_propose`/`grant_status`, which
+is how a signed revoke lands when nothing is pending). relay down =
+proposals stay local and expire; nothing fails open.
+
+enrollment is a local ceremony, never remote:
+
+```
+local-agent approve enroll --name phone   # elevated; one-time code + instructions
+local-agent approve list
+local-agent approve revoke phone
+local-agent approve submit --file signed-message.json   # paste fallback
+```
+
+the key cannot approve until its test signature verifies AND oz
+confirms the credential fingerprint in the local cli. canonical
+encoding + challenge fixture vectors for the approval page live in
+`testdata/canonical-fixtures.json`; the relay interface contract is
+documented in `relay.go`.
 
 ## security model, briefly
 
@@ -111,11 +155,15 @@ extends, or widens a grant.
 - loopback bind only. the lan, the internet, and other tailnet nodes
   cannot reach it except through `tailscale serve` https + token. the
   admin channel is a separate loopback port serve never proxies.
-- grant caps bind every issuer: ttl at/under the hard max, paths inside
-  allow roots, never the config/audit tree, a denylisted tree, or the
-  whole profile; verbs/tools from the known set (exec/screenshot grants
-  refuse as unknown in 2a). the canonical grant encoding is fixture-
-  tested — it is what phase 2b phone approval will sign.
+- grant caps bind every issuer, including a valid phone signature: ttl
+  at/under the hard max, paths inside allow roots, never the
+  config/audit tree, a denylisted tree, or the whole profile;
+  verbs/tools from the known set (exec/screenshot grants refuse as
+  unknown). the canonical grant encoding is fixture-tested — it is
+  what the passkey signs.
+- phone approval keys are pinned public keys only (`approvers.json`,
+  config-dir acl); the private key never leaves oz's phone. someone at
+  the open laptop cannot approve: local presence is not a signature.
 - kill switch is local: `local-agent revoke-all`, stop the service,
   turn serve off, rotate the token — none of it needs tacitus or the
   network.
@@ -169,6 +217,8 @@ json, unknown fields refuse. defaults in parentheses:
 | `max_write_bytes` (1 MiB) | per create/write text cap |
 | `max_copy_bytes` (256 MiB) | per file_copy cap |
 | `trash_dir` (`<config dir>/trash`) | where D-verb deletes land by default |
+| `relay_base_url` (`https://mcp.casuconsulto.click`) | phone-approval relay mailbox (slice 2 finalizes) |
+| `relay_key` | mailbox credential generated by `config ensure`; empty = relay disabled |
 
 default allow roots at token generation: `Downloads`, `Documents`,
 `Desktop` under the user profile (the explicit short list from spec
