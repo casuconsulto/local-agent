@@ -516,6 +516,10 @@ func cmdApproveEnroll(args []string) error {
 	info := resp.Enrollment
 	fmt.Printf("enrollment ceremony open for approver %q (expires %s)\n\n", info.Name, info.ExpiresAt)
 	fmt.Printf("1. on your phone, open: %s\n", info.ApprovalURL)
+	fmt.Println("   or scan:")
+	if err := printQRCode(os.Stdout, info.ApprovalURL); err != nil {
+		fmt.Println("   (qr unavailable:", err, ")")
+	}
 	fmt.Printf("2. enter this one-time code: %s\n", info.Code)
 	fmt.Printf("3. register the passkey (biometric/pin) when prompted.\n")
 	fmt.Printf("4. the page then asks for a test signature; approve that too.\n\n")
