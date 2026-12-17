@@ -135,7 +135,7 @@ func TestProposalLifecycle(t *testing.T) {
 		t.Fatalf("path_normalization = %v, want %s", structured["path_normalization"], pathNormalization())
 	}
 	// proposal alone exposes no write tools
-	if names := rig.toolNames(t); len(names) != 12 || names["file_delete"] {
+	if names := rig.toolNames(t); len(names) != 13 || names["file_delete"] {
 		t.Fatalf("proposal exposed tools: %v", names)
 	}
 	// second proposal while pending refuses
@@ -282,7 +282,7 @@ func TestApprovalTamperRefusals(t *testing.T) {
 		if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
 			t.Fatalf("%s: tampered signed scope approved", name)
 		}
-		if names := rig.toolNames(t); len(names) != 12 {
+		if names := rig.toolNames(t); len(names) != 13 {
 			t.Fatalf("%s: refusal left tools exposed: %v", name, names)
 		}
 		if st := rig.agent.proposalStatus(""); st["status"] != "refused" {
@@ -423,7 +423,7 @@ func TestUnenrolledRevokedWrongOriginMissingUV(t *testing.T) {
 	attempt("revoked key", func(signed *grant, p *pendingProposal) signedMessage {
 		return approvalMessage(t, rig, auth, signed)
 	})
-	if names := rig.toolNames(t); len(names) != 12 {
+	if names := rig.toolNames(t); len(names) != 13 {
 		t.Fatalf("refusals left tools exposed: %v", names)
 	}
 }
@@ -523,7 +523,7 @@ func TestSignedRevokeAll(t *testing.T) {
 	if result["cancelled_request"] == "" {
 		t.Fatalf("revoke-all did not cancel pending: %v", result)
 	}
-	if names := rig.toolNames(t); len(names) != 12 {
+	if names := rig.toolNames(t); len(names) != 13 {
 		t.Fatalf("tools after signed revoke-all: %v", names)
 	}
 	if st := rig.agent.proposalStatus(""); st["status"] != "revoked" {
@@ -871,7 +871,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	if result["isError"] == true {
 		t.Fatalf("grant_status refused: %v", result)
 	}
-	if names := rig.toolNames(t); len(names) != 12 {
+	if names := rig.toolNames(t); len(names) != 13 {
 		t.Fatalf("signed revoke via relay did not kill grant: %v", names)
 	}
 }
@@ -886,7 +886,7 @@ func TestRelayUnreachableFailsClosed(t *testing.T) {
 	if st := rig.agent.proposalStatus(view["request_id"].(string)); st["status"] != "pending" {
 		t.Fatalf("status with relay down: %v", st)
 	}
-	if names := rig.toolNames(t); len(names) != 12 {
+	if names := rig.toolNames(t); len(names) != 13 {
 		t.Fatalf("relay failure exposed tools: %v", names)
 	}
 	waitFor(t, "relay_error audit", func() bool {

@@ -39,8 +39,9 @@ import (
 
 type adminRequest struct {
 	Token string        `json:"token"`
-	Op    string        `json:"op"` // ping | issue | list | revoke | revoke_all | approve_*
+	Op    string        `json:"op"` // ping | issue | issue_exec | list | revoke | revoke_all | approve_*
 	Grant *grantRequest `json:"grant,omitempty"`
+	Exec  *execRequest  `json:"exec,omitempty"` // issue_exec: phase 3 allowlist
 	ID    string        `json:"id,omitempty"`
 	// phase 2b approve ops: enroll ceremony, approver list/revoke, and
 	// signed-message submission (paste fallback; relay is primary).
@@ -53,6 +54,8 @@ type adminResponse struct {
 	Error      string            `json:"error,omitempty"`
 	Grant      *grant            `json:"grant,omitempty"`
 	Grants     []*grant          `json:"grants,omitempty"`
+	ExecGrant  *execGrant        `json:"exec_grant,omitempty"`
+	ExecGrants []*execGrant      `json:"exec_grants,omitempty"`
 	Revoked    []string          `json:"revoked,omitempty"`
 	Enrollment *enrollmentInfo   `json:"enrollment,omitempty"`
 	Approvers  []approverSummary `json:"approvers,omitempty"`
@@ -191,25 +194,63 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 			return adminResponse{Error: "audit log unwritable; grant refused (fail closed)"}
 		}
 		return adminResponse{OK: true, Grant: g}
+	case "issue_exec":
+		if req.Exec == nil {
+			return adminResponse{Error: "issue_exec requires an exec request"}
+		}
+		g, err := a.caps.validateAndBuildExec(*req.Exec, "oz-local-cli", a.cfg.NodeName, time.Now())
+		if err != nil {
+			a.audit.append(auditEntry{
+				Event: "admin", Caller: "oz-local-cli", Result: "refused",
+				Reason: "exec grant issuance refused: " + err.Error(),
+			})
+			return adminResponse{Error: err.Error()}
+		}
+		if err := a.issueExecGrant(g, "oz-local-cli", nil); err != nil {
+			return adminResponse{Error: err.Error()}
+		}
+		return adminResponse{OK: true, ExecGrant: g}
 	case "list":
 		active, expired := a.grants.list()
 		a.auditExpired(expired)
 		if active == nil {
 			active = []*grant{}
 		}
-		return adminResponse{OK: true, Grants: active}
+		execActive, execExpired := a.exec.list()
+		a.auditExecExpired(execExpired)
+		if execActive == nil {
+			execActive = []*execGrant{}
+		}
+		return adminResponse{OK: true, Grants: active, ExecGrants: execActive}
 	case "revoke":
 		revoked, expired := a.grants.revoke(req.ID)
 		a.auditExpired(expired)
-		if revoked == nil {
+		if revoked != nil {
+			a.audit.append(auditEntry{
+				Event: "grant_revoked", GrantID: revoked.ID, Caller: "oz-local-cli",
+				Result: "ok", Reason: revoked.Reason,
+				Args: map[string]any{"canonical_hash": revoked.canonicalHash()},
+			})
+			return adminResponse{OK: true, Revoked: []string{revoked.ID}}
+		}
+		// phase 3: the id may name an exec grant; revoking it kills
+		// its running jobs (a revoke that left them alive would not
+		// be a revoke).
+		execRevoked, execExpired := a.exec.revoke(req.ID)
+		a.auditExecExpired(execExpired)
+		if execRevoked == nil {
 			return adminResponse{Error: fmt.Sprintf("no live grant %q", req.ID)}
 		}
+		killed := a.killExecJobsForGrant(execRevoked.ID, "oz-local-cli")
 		a.audit.append(auditEntry{
-			Event: "grant_revoked", GrantID: revoked.ID, Caller: "oz-local-cli",
-			Result: "ok", Reason: revoked.Reason,
-			Args: map[string]any{"canonical_hash": revoked.canonicalHash()},
+			Event: "exec_grant_revoked", GrantID: execRevoked.ID, Caller: "oz-local-cli",
+			Result: "ok", Reason: execRevoked.Reason,
+			Args: map[string]any{
+				"kind": "exec", "canonical_hash": execRevoked.canonicalHash(),
+				"killed_exec_jobs": strings.Join(killed, ","),
+			},
 		})
-		return adminResponse{OK: true, Revoked: []string{revoked.ID}}
+		return adminResponse{OK: true, Revoked: []string{execRevoked.ID}}
 	case "revoke_all":
 		revoked, expired := a.grants.revokeAll()
 		a.auditExpired(expired)
@@ -217,11 +258,22 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 		for _, g := range revoked {
 			ids = append(ids, g.ID)
 		}
+		execRevoked, execExpired := a.exec.revokeAll()
+		a.auditExecExpired(execExpired)
+		execIDs := []string{}
+		for _, g := range execRevoked {
+			execIDs = append(execIDs, g.ID)
+		}
+		killed := a.killAllExecJobs("revoke_all", "oz-local-cli")
 		a.audit.append(auditEntry{
 			Event: "grant_revoke_all", Caller: "oz-local-cli", Result: "ok",
-			Args: map[string]any{"revoked": strings.Join(ids, ",")},
+			Args: map[string]any{
+				"revoked":          strings.Join(ids, ","),
+				"revoked_exec":     strings.Join(execIDs, ","),
+				"killed_exec_jobs": strings.Join(killed, ","),
+			},
 		})
-		return adminResponse{OK: true, Revoked: ids}
+		return adminResponse{OK: true, Revoked: append(ids, execIDs...)}
 	case "approve_enroll_start":
 		info, err := a.startEnrollment(req.Name)
 		if err != nil {

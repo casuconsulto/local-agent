@@ -15,8 +15,9 @@ import (
 
 // local-agent: gated MCP agent. R is the resting state; C/U/D file tools
 // (phase 2a) are exposed only under narrow, expiring grants oz issues
-// through the local admin channel. exec and screenshot are later cuts
-// and do not exist here.
+// through the local admin channel or by passkey signature; exec
+// (phase 3) is a program-allowlist job model under its own grant kind.
+// screenshot is a later cut and does not exist here.
 
 func main() {
 	if len(os.Args) < 2 {
@@ -68,6 +69,13 @@ usage:
   local-agent grant --verbs UD --path <dir> [--path <dir>]... [--tool name]...
                     [--ttl 30m] [--hard-delete] [--no-backups]
                     [--recursive-path <dir>]... --reason "..." [--config path]
+  local-agent grant --exec-file <exec.json> [--ttl 30m] [--reason "..."] [--config path]
+                    exec.json: {"entries":[{"program":"C:\\...\\python.exe",
+                      "args":["train.py",{"slot":"epochs","kind":"int","min":1,"max":100}],
+                      "env":["CUDA_VISIBLE_DEVICES"]}],
+                      "cwd":"C:\\Users\\oz\\Documents\\proj",
+                      "max_job_seconds":14400,"max_concurrent":1,
+                      "ttl_seconds":1800,"reason":"..."}
   local-agent grants [--config path]
   local-agent revoke <grant-id> [--config path]
   local-agent revoke-all [--config path]
@@ -314,12 +322,16 @@ func cmdGrant(args []string) error {
 	reason := fs.String("reason", "", "why this grant (required, audited)")
 	hardDelete := fs.Bool("hard-delete", false, "allow permanent delete instead of trash")
 	noBackups := fs.Bool("no-backups", false, "file_write keeps no timestamped backup under this grant")
+	execFile := fs.String("exec-file", "", "issue an exec allowlist grant from this json file (phase 3; instead of --verbs/--path)")
 	var paths, tools, recursivePaths stringList
 	fs.Var(&paths, "path", "path scope directory (repeatable, required)")
 	fs.Var(&tools, "tool", "narrow to this write tool (repeatable)")
 	fs.Var(&recursivePaths, "recursive-path", "exact path recursive dir_delete may remove (repeatable, must match a --path)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *execFile != "" {
+		return cmdGrantExec(*configPath, *execFile, *ttlFlag, *reason, *verbsFlag, paths)
 	}
 	verbs, err := parseVerbs(*verbsFlag)
 	if err != nil {
@@ -373,6 +385,60 @@ func cmdGrant(args []string) error {
 	return nil
 }
 
+// cmdGrantExec is local exec issuance (phase 3): oz writes the exact
+// allowlist as json and issues it through the admin channel, same
+// trust shape as file grants. --ttl/--reason override the file when
+// given. the agent re-validates every cap; this cli validates
+// nothing the agent would not.
+func cmdGrantExec(configPath, execFile, ttlFlag, reasonFlag, verbsFlag string, paths []string) error {
+	if verbsFlag != "" || len(paths) > 0 {
+		return errors.New("--exec-file replaces --verbs/--path; do not combine them")
+	}
+	data, err := os.ReadFile(execFile)
+	if err != nil {
+		return err
+	}
+	req, err := parseExecRequestJSON(data)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", execFile, err)
+	}
+	if ttlFlag != "" {
+		ttl, err := time.ParseDuration(ttlFlag)
+		if err != nil {
+			return fmt.Errorf("--ttl: %w", err)
+		}
+		req.TTLSeconds = int64(ttl.Seconds())
+		if req.TTLSeconds <= 0 {
+			return errors.New("--ttl must be at least 1s")
+		}
+	}
+	if strings.TrimSpace(reasonFlag) != "" {
+		req.Reason = reasonFlag
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return errors.New("exec grant reason is required (in the file or --reason)")
+	}
+	cfg, err := loadConfigForAdmin(configPath)
+	if err != nil {
+		return err
+	}
+	resp, err := adminCall(cfg, adminRequest{Op: "issue_exec", Exec: &req})
+	if err != nil {
+		return err
+	}
+	g := resp.ExecGrant
+	fmt.Printf("exec grant issued: %s\n", g.ID)
+	for i, e := range g.Entries {
+		fmt.Printf("  entry %d: %s args=%v env=%v\n", i, e.Program, e.Args, e.Env)
+	}
+	fmt.Printf("  cwd: %s  max_job_seconds: %d  max_concurrent: %d\n", g.Cwd, g.MaxJobSeconds, g.MaxConcurrent)
+	fmt.Printf("  expires: %s (new job starts stop then; running jobs continue to their cap)\n",
+		g.ExpiresAt.Local().Format("2006-01-02 15:04:05 MST"))
+	fmt.Printf("  canonical hash: %s\n", g.canonicalHash())
+	fmt.Printf("revoke early (kills its running jobs): local-agent revoke %s\n", g.ID)
+	return nil
+}
+
 func cmdGrants(args []string) error {
 	fs := flag.NewFlagSet("grants", flag.ContinueOnError)
 	configPath := fs.String("config", defaultConfigPath(), "config file path")
@@ -387,7 +453,7 @@ func cmdGrants(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(resp.Grants) == 0 {
+	if len(resp.Grants) == 0 && len(resp.ExecGrants) == 0 {
 		fmt.Println("no live grants; agent is in R mode")
 		return nil
 	}
@@ -396,6 +462,15 @@ func cmdGrants(args []string) error {
 			g.ID, strings.Join(g.Verbs, ""),
 			g.ExpiresAt.Local().Format("15:04:05"),
 			strings.Join(g.Paths, ","), g.Reason)
+	}
+	for _, g := range resp.ExecGrants {
+		progs := make([]string, len(g.Entries))
+		for i, e := range g.Entries {
+			progs[i] = e.Program
+		}
+		fmt.Printf("%s  exec  expires=%s  cwd=%s  programs=%s  max_job=%ds  concurrent=%d  reason=%q\n",
+			g.ID, g.ExpiresAt.Local().Format("15:04:05"), g.Cwd,
+			strings.Join(progs, ","), g.MaxJobSeconds, g.MaxConcurrent, g.Reason)
 	}
 	return nil
 }

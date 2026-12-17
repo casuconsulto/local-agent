@@ -215,6 +215,149 @@
       "challenge_b64url": "feaKOVGFPfqOH5TY8qHOlttcCriToKo5DfXtrTDHzMM"
     }
   ],
+  "canonical_exec_rules": [
+    "json object, keys sorted lexicographically at every level, no whitespace, utf-8, no html escaping of <>& (JSON.stringify semantics)",
+    "every field explicit: action (always \"exec\"), cwd, entries, expires_at, id, issued_at, issued_by, max_concurrent, max_job_seconds, node_id, reason; the relay kind discriminator is not a canonical field",
+    "entries keep order (entry index is meaning); each entry is {args, env, program} with env sorted and deduped",
+    "a literal arg is a json string; a slot arg is an object: enum {kind,slot,values} (values keep order), int {kind,max,min,slot}, path {kind,slot,under}",
+    "program/cwd/under normalized like grant paths per path_normalization: windows = backslashes to slashes, dot segments cleaned, whole path lowercased; posix = cleaned, case preserved",
+    "times utc rfc3339 seconds; reason/literals/enum values must not contain U+2028/U+2029 or NUL (agent refuses)",
+    "challenge = sha256(canonical_bytes || nonce_raw || node_id), same formula as grant/update"
+  ],
+  "exec_vectors": [
+    {
+      "name": "exec-windows-python-slots",
+      "path_normalization": "windows",
+      "exec": {
+        "action": "exec",
+        "cwd": "C:\\Users\\oz\\Documents\\proj",
+        "entries": [
+          {
+            "program": "C:\\Users\\oz\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+            "args": [
+              "train.py",
+              {
+                "slot": "mode",
+                "kind": "enum",
+                "values": [
+                  "fast",
+                  "full"
+                ]
+              },
+              {
+                "slot": "epochs",
+                "kind": "int",
+                "min": 1,
+                "max": 100
+              },
+              {
+                "slot": "data",
+                "kind": "path",
+                "under": "C:\\Users\\oz\\Documents\\proj\\data"
+              }
+            ],
+            "env": [
+              "PYTHONHASHSEED",
+              "CUDA_VISIBLE_DEVICES"
+            ]
+          }
+        ],
+        "expires_at": "2026-12-16T18:30:00Z",
+        "id": "exec-20261216-180000-a1b2c3",
+        "issued_at": "2026-12-16T18:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "max_concurrent": 2,
+        "max_job_seconds": 14400,
+        "node_id": "flyusa-32",
+        "reason": "train the <small> model & check — overnight"
+      },
+      "canonical_bytes": "{\"action\":\"exec\",\"cwd\":\"c:/users/oz/documents/proj\",\"entries\":[{\"args\":[\"train.py\",{\"kind\":\"enum\",\"slot\":\"mode\",\"values\":[\"fast\",\"full\"]},{\"kind\":\"int\",\"max\":100,\"min\":1,\"slot\":\"epochs\"},{\"kind\":\"path\",\"slot\":\"data\",\"under\":\"c:/users/oz/documents/proj/data\"}],\"env\":[\"CUDA_VISIBLE_DEVICES\",\"PYTHONHASHSEED\"],\"program\":\"c:/users/oz/appdata/local/programs/python/python312/python.exe\"}],\"expires_at\":\"2026-12-16T18:30:00Z\",\"id\":\"exec-20261216-180000-a1b2c3\",\"issued_at\":\"2026-12-16T18:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"max_concurrent\":2,\"max_job_seconds\":14400,\"node_id\":\"flyusa-32\",\"reason\":\"train the <small> model & check — overnight\"}",
+      "canonical_sha256": "737f79873d5af4de8e5aa8301bbcc7656c9d9d4c47a4bbb76012c8f85a89af12",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "IJhBdJhrGXsL0SVuOalnwndm7inH7zfCXG0jcEweCjI"
+    },
+    {
+      "name": "exec-posix-mixed-case",
+      "path_normalization": "posix",
+      "exec": {
+        "action": "exec",
+        "cwd": "/home/Oz/Proj",
+        "entries": [
+          {
+            "program": "/usr/bin/python3",
+            "args": [
+              "-u",
+              "run.py",
+              {
+                "slot": "seed",
+                "kind": "int",
+                "min": -1000,
+                "max": 1000
+              }
+            ],
+            "env": []
+          },
+          {
+            "program": "/opt/Tools/ffmpeg",
+            "args": [
+              {
+                "slot": "input",
+                "kind": "path",
+                "under": "/home/Oz/Proj/media"
+              },
+              "-y",
+              "out.mp4"
+            ],
+            "env": [
+              "LANG"
+            ]
+          }
+        ],
+        "expires_at": "2026-12-16T19:00:00Z",
+        "id": "exec-20261216-183000-d4e5f6",
+        "issued_at": "2026-12-16T18:30:00Z",
+        "issued_by": "oz-local-cli",
+        "max_concurrent": 1,
+        "max_job_seconds": 3600,
+        "node_id": "test-node",
+        "reason": "posix vector: case preserved, entries keep order"
+      },
+      "canonical_bytes": "{\"action\":\"exec\",\"cwd\":\"/home/Oz/Proj\",\"entries\":[{\"args\":[\"-u\",\"run.py\",{\"kind\":\"int\",\"max\":1000,\"min\":-1000,\"slot\":\"seed\"}],\"env\":[],\"program\":\"/usr/bin/python3\"},{\"args\":[{\"kind\":\"path\",\"slot\":\"input\",\"under\":\"/home/Oz/Proj/media\"},\"-y\",\"out.mp4\"],\"env\":[\"LANG\"],\"program\":\"/opt/Tools/ffmpeg\"}],\"expires_at\":\"2026-12-16T19:00:00Z\",\"id\":\"exec-20261216-183000-d4e5f6\",\"issued_at\":\"2026-12-16T18:30:00Z\",\"issued_by\":\"oz-local-cli\",\"max_concurrent\":1,\"max_job_seconds\":3600,\"node_id\":\"test-node\",\"reason\":\"posix vector: case preserved, entries keep order\"}",
+      "canonical_sha256": "b1dd0b3be75eb69ac86e636fffd6633fdfe5833cf34fea94d49f6de33f0fb498",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "test-node",
+      "challenge_b64url": "cA3U2X3MyLrCP54rKh1iy2cnAObGemQxGLgL11a1hlU"
+    },
+    {
+      "name": "exec-minimal-no-args",
+      "path_normalization": "windows",
+      "exec": {
+        "action": "exec",
+        "cwd": "C:\\Users\\oz\\Downloads",
+        "entries": [
+          {
+            "program": "C:\\tools\\yt-dlp.exe",
+            "args": [],
+            "env": []
+          }
+        ],
+        "expires_at": "2026-12-16T18:10:00Z",
+        "id": "exec-20261216-180000-000001",
+        "issued_at": "2026-12-16T18:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "max_concurrent": 1,
+        "max_job_seconds": 60,
+        "node_id": "flyusa-32",
+        "reason": "minimal"
+      },
+      "canonical_bytes": "{\"action\":\"exec\",\"cwd\":\"c:/users/oz/downloads\",\"entries\":[{\"args\":[],\"env\":[],\"program\":\"c:/tools/yt-dlp.exe\"}],\"expires_at\":\"2026-12-16T18:10:00Z\",\"id\":\"exec-20261216-180000-000001\",\"issued_at\":\"2026-12-16T18:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"max_concurrent\":1,\"max_job_seconds\":60,\"node_id\":\"flyusa-32\",\"reason\":\"minimal\"}",
+      "canonical_sha256": "24a0def13e7aa21eb152562a568c439686b6ccea6cad1fae42f69aeb7cfab8fb",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "t5OectL1ooPLgvNIZpGSsO7THQrdspZc0_MG6QY4eLQ"
+    }
+  ],
   "windows_path_vectors": [
     {
       "input": "C:\\Users\\OZ\\Downloads\\",

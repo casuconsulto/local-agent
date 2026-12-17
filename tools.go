@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,11 +19,13 @@ import (
 
 // read tools are always exposed. write tools (phase 2a) appear in
 // tools/list only while a live grant covers them; in R mode the list is
-// exactly the 9 reads plus grant_propose/grant_status/update_propose
-// (phases 2b/2b.2: a proposal exposes nothing and issues nothing; only
-// oz's passkey signature over the exact scope or release can do that),
-// and calling a write tool refuses and audits. exec and screenshot do
-// not exist in this build.
+// exactly the 9 reads plus grant_propose/grant_status/update_propose/
+// exec_propose (phases 2b/2b.2/3: a proposal exposes nothing and
+// issues nothing; only oz's passkey signature over the exact scope,
+// release, or exec allowlist can do that), and calling a write tool
+// refuses and audits. the exec job tools appear only under a live
+// exec grant (status/output/kill also while a job runs past grant
+// expiry). screenshot does not exist in this build.
 
 type toolDef struct {
 	Name        string         `json:"name"`
@@ -162,6 +165,15 @@ func proposalToolDefs() []toolDef {
 				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
 				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
 			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
+		{"exec_propose", "propose an exact exec allowlist for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, and exec, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
+			schema(map[string]any{
+				"entries":         map[string]any{"type": "array", "description": "1-8 allowlist entries: {program, args, env}", "items": map[string]any{"type": "object"}},
+				"cwd":             prop("string", "existing directory inside an allow root; every job runs there"),
+				"max_job_seconds": prop("integer", "per-job duration cap seconds, default 3600, hard max 14400"),
+				"max_concurrent":  prop("integer", "concurrent job cap, default 1, max 2"),
+				"ttl_seconds":     prop("integer", "grant lifetime seconds (window to start jobs; default from config, hard max enforced)"),
+				"reason":          prop("string", "why this exec scope, shown to oz on the approval page and audited"),
+			}, "entries", "cwd", "reason")},
 	}
 }
 
@@ -184,6 +196,11 @@ var allowedArgs = map[string]map[string]bool{
 	"grant_propose":  {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
 	"grant_status":   {"request_id": true},
 	"update_propose": {"version": true, "url": true, "zip_sha256": true, "exe_sha256": true, "changelog": true, "rollback": true},
+	"exec_propose":   {"entries": true, "cwd": true, "max_job_seconds": true, "max_concurrent": true, "ttl_seconds": true, "reason": true},
+	"exec_start":     {"entry_index": true, "grant_id": true, "slots": true, "confirm": true, "reason": true},
+	"exec_status":    {"job_id": true},
+	"exec_output":    {"job_id": true, "offset": true, "max_bytes": true},
+	"exec_kill":      {"job_id": true, "confirm": true, "reason": true},
 }
 
 type agent struct {
@@ -191,6 +208,7 @@ type agent struct {
 	policy  *pathPolicy
 	audit   *auditLog
 	grants  *grantStore
+	exec    *execStore
 	caps    grantCaps
 	approve *approveState
 	relay   *relayClient // nil when relay unconfigured
@@ -208,9 +226,12 @@ type agent struct {
 	updateFetch     updateFetcher
 	updateApplyHook func(*updateProposal)
 	spawnHelperHook func(helperPath, pendingPath string) error
-	restartMode     string // "" = scm on windows, exec elsewhere
-	updatePID       int    // 0 = os.Getpid; tests point at a dummy process
-	exitProcess     func(int)
+	// execLogCapOverride shrinks the 64MiB job log cap in tests so
+	// truncation is exercisable without writing 64MiB. production 0.
+	execLogCapOverride int64
+	restartMode        string // "" = scm on windows, exec elsewhere
+	updatePID          int    // 0 = os.Getpid; tests point at a dummy process
+	exitProcess        func(int)
 }
 
 // newAgent wires an agent in R mode: the grant store starts empty, which
@@ -235,7 +256,7 @@ func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
 	}
 	a := &agent{
 		cfg: cfg, policy: policy, audit: audit,
-		grants: newGrantStore(), caps: caps, approve: newApproveState(cfg),
+		grants: newGrantStore(), exec: newExecStore(), caps: caps, approve: newApproveState(cfg),
 		started: time.Now(), currentVersion: version,
 		healthWindow: updateHealthWindow, exitProcess: os.Exit,
 	}
@@ -261,15 +282,18 @@ func (a *agent) auditExpired(expired []*grant) {
 func (a *agent) mode() string {
 	n, expired := a.grants.activeCount()
 	a.auditExpired(expired)
-	if n > 0 {
+	execGrants, execExpired := a.exec.list()
+	a.auditExecExpired(execExpired)
+	if n > 0 || len(execGrants) > 0 || a.exec.runningJobs() > 0 {
 		return "R+grant"
 	}
 	return "R"
 }
 
 // listTools is the dynamic tools/list: 9 reads + grant_propose/
-// grant_status/update_propose always (12 in R), plus exactly the
-// write tools live grants expose.
+// grant_status/update_propose/exec_propose always (13 in R), plus
+// exactly the write tools live grants expose, plus the exec job
+// tools a live exec grant (or a still-running job) exposes.
 func (a *agent) listTools() []toolDef {
 	defs := readToolDefs()
 	defs = append(defs, proposalToolDefs()...)
@@ -280,6 +304,7 @@ func (a *agent) listTools() []toolDef {
 			defs = append(defs, d)
 		}
 	}
+	defs = append(defs, a.execToolDefs()...)
 	return defs
 }
 
@@ -420,6 +445,24 @@ func parseUpdateArgs(args map[string]any) (updateRequest, error) {
 	return req, nil
 }
 
+// parseExecArgs turns exec_propose arguments into the same
+// execRequest shape the local cli issues from --exec-file, via the
+// strict json decoder, so caps and canonicalization are one path.
+func parseExecArgs(args map[string]any) (execRequest, error) {
+	data, err := json.Marshal(args)
+	if err != nil {
+		return execRequest{}, err
+	}
+	req, err := parseExecRequestJSON(data)
+	if err != nil {
+		return execRequest{}, fmt.Errorf("exec_propose arguments: %w", err)
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return execRequest{}, errors.New("reason is required: oz reads it on the approval page")
+	}
+	return req, nil
+}
+
 func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, *callMeta, error) {
 	allowed, known := allowedArgs[name]
 	if !known {
@@ -460,6 +503,9 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			return a.dirDelete(args)
 		}
 	}
+	if isExecJobTool(name) {
+		return a.callExecTool(name, args)
+	}
 	read := func(v any, err error) (any, *callMeta, error) {
 		return v, &callMeta{verb: "R"}, err
 	}
@@ -480,6 +526,13 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			return read(nil, err)
 		}
 		return read(a.proposeUpdate(req))
+	case "exec_propose":
+		a.pollRelayOnce()
+		req, err := parseExecArgs(args)
+		if err != nil {
+			return read(nil, err)
+		}
+		return read(a.proposeExec(req))
 	case "grant_status":
 		a.pollRelayOnce()
 		requestID, _, err := argString(args, "request_id")
@@ -490,8 +543,11 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 	case "health":
 		n, expired := a.grants.activeCount()
 		a.auditExpired(expired)
+		execGrants, execExpired := a.exec.list()
+		a.auditExecExpired(execExpired)
+		runningJobs := a.exec.runningJobs()
 		mode := "R"
-		if n > 0 {
+		if n > 0 || len(execGrants) > 0 || runningJobs > 0 {
 			mode = "R+grant"
 		}
 		a.approve.mu.Lock()
@@ -502,7 +558,8 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"version": version, "mode": mode, "node": a.cfg.NodeName,
 			"uptime_seconds": int64(time.Since(a.started).Seconds()),
 			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
-			"live_grants": n, "pending_proposal": pending,
+			"live_grants": n, "live_exec_grants": len(execGrants),
+			"running_exec_jobs": runningJobs, "pending_proposal": pending,
 			"approvers": approvers, "relay_configured": a.relay != nil,
 		}, nil)
 	case "system_info":

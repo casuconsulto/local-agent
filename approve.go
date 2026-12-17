@@ -216,9 +216,10 @@ func saveApprovers(path string, approvers []*approver) error {
 
 type pendingProposal struct {
 	requestID string
-	kind      string // "grant" | "update" (phase 2b.2): one pending slot across kinds
+	kind      string // "grant" | "update" | "exec" (phase 3): one pending slot across kinds
 	grant     *grant // provisional: issued only if oz signs this scope (or a narrowing)
 	update    *updateProposal
+	exec      *execGrant
 	nonce     []byte
 	expiresAt time.Time
 }
@@ -228,8 +229,11 @@ type pendingProposal struct {
 // kind-specific verification lives in applyApprovalLocked /
 // applySignedUpdateLocked and never crosses over.
 func (p *pendingProposal) canonicalBytes() []byte {
-	if p.kind == "update" {
+	switch p.kind {
+	case "update":
 		return p.update.canonicalBytes()
+	case "exec":
+		return p.exec.canonicalBytes()
 	}
 	return p.grant.canonicalBytes()
 }
@@ -240,8 +244,11 @@ func (p *pendingProposal) canonicalHash() string {
 }
 
 func (p *pendingProposal) summary() string {
-	if p.kind == "update" {
+	switch p.kind {
+	case "update":
 		return p.update.summary()
+	case "exec":
+		return p.exec.summary()
 	}
 	return p.grant.Reason
 }
@@ -256,7 +263,7 @@ func (p *pendingProposal) version() string {
 type proposalOutcome struct {
 	requestID     string
 	status        string // approved | denied | expired | refused | revoked | update_failed
-	kind          string // grant | update
+	kind          string // grant | update | exec
 	version       string // update only
 	detail        string // update apply state / failure reason
 	denialText    string
@@ -378,7 +385,7 @@ func (a *agent) proposeGateLocked(now time.Time) error {
 		return fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr)
 	}
 	if s.pending != nil {
-		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant and update",
+		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant, update, and exec",
 			s.pending.kind, s.pending.requestID, s.pending.expiresAt.UTC().Format(time.RFC3339))
 	}
 	if now.Before(s.cooldownUntil) {
@@ -458,6 +465,9 @@ func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
 	if p.kind == "update" {
 		return a.updateProposalViewLocked(p)
 	}
+	if p.kind == "exec" {
+		return a.execProposalViewLocked(p)
+	}
 	canonical := p.grant.canonicalBytes()
 	return map[string]any{
 		"status":             "pending",
@@ -500,6 +510,11 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 			out["version"] = s.pending.update.Version
 			out["current_version"] = s.pending.update.CurrentVersion
 			out["rollback"] = s.pending.update.Rollback
+		}
+		if s.pending.kind == "exec" {
+			out["grant_id"] = s.pending.exec.ID
+			out["cwd"] = s.pending.exec.Cwd
+			out["grant_expires_at"] = s.pending.exec.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 		return out
 	}
@@ -559,6 +574,7 @@ type signedMessage struct {
 	RequestID     string          `json:"request_id,omitempty"`
 	Proposal      *grant          `json:"proposal,omitempty"`    // approval: the signed scope
 	Update        *updateProposal `json:"update,omitempty"`      // update: the signed release
+	Exec          *execGrant      `json:"exec,omitempty"`        // exec approval: the signed allowlist
 	DenialText    string          `json:"denial_text,omitempty"` // denial: oz's optional text
 	IssuedAt      string          `json:"issued_at,omitempty"`   // revoke_all
 	Nonce         string          `json:"nonce,omitempty"`       // revoke_all, base64url 128-bit
@@ -685,32 +701,47 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	}
 	// kind confusion is impossible. the wire shape is symmetric
 	// (slice 2 page contract): kind "approval" carrying a proposal
-	// object answers a grant proposal; kind "approval" carrying an
-	// update object answers an update proposal; the canonical
-	// action inside the signed bytes ("update") is the authority,
-	// the update field is its echo. denial answers either kind (it
-	// only narrows). a crossed or ambiguous answer burns the nonce
-	// like any other garbage addressed to the request, and
-	// issues/downloads nothing.
+	// object answers a grant proposal; carrying an update object
+	// answers an update proposal; carrying an exec object answers
+	// an exec proposal (phase 3). the canonical action inside the
+	// signed bytes ("update" / "exec") is the authority, the field
+	// is its echo. denial answers any kind (it only narrows) and
+	// carries no approval object. a crossed or ambiguous answer
+	// burns the nonce like any other garbage addressed to the
+	// request, and issues/downloads/runs nothing.
 	switch msg.Kind {
 	case "denial":
+		if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil {
+			return burn("refused", errors.New("denial also carries an approval object; ambiguous kinds refuse"))
+		}
 		return a.applyDenialLocked(msg, p, ap, source, now, burn)
 	case "approval":
+		objects := 0
+		for _, present := range []bool{msg.Proposal != nil, msg.Update != nil, msg.Exec != nil} {
+			if present {
+				objects++
+			}
+		}
 		switch {
-		case msg.Proposal != nil && msg.Update != nil:
-			return burn("refused", errors.New("approval carries both a grant proposal and an update object; ambiguous kinds refuse"))
+		case objects > 1:
+			return burn("refused", errors.New("approval carries more than one of grant proposal / update / exec objects; ambiguous kinds refuse"))
+		case msg.Exec != nil:
+			if p.kind != "exec" {
+				return burn("refused", fmt.Errorf("signed exec approval cannot answer a %s proposal; nothing issued, nothing started", p.kind))
+			}
+			return a.applySignedExecLocked(msg, p, ap, source, now, burn)
 		case msg.Update != nil:
 			if p.kind != "update" {
-				return burn("refused", errors.New("signed update approval cannot answer a grant proposal; no grant issued, no update started"))
+				return burn("refused", fmt.Errorf("signed update approval cannot answer a %s proposal; nothing issued, nothing started", p.kind))
 			}
 			return a.applySignedUpdateLocked(msg, p, ap, source, now, burn)
 		case msg.Proposal != nil:
 			if p.kind != "grant" {
-				return burn("refused", errors.New("signed grant approval cannot answer an update proposal; no grant issued, no update started"))
+				return burn("refused", fmt.Errorf("signed grant approval cannot answer a %s proposal; nothing issued, nothing started", p.kind))
 			}
 			return a.applyApprovalLocked(msg, p, ap, source, now, burn)
 		default:
-			return burn("refused", errors.New("approval carries neither a grant proposal nor an update object"))
+			return burn("refused", errors.New("approval carries no grant proposal, update, or exec object"))
 		}
 	}
 	return burn("refused", fmt.Errorf("unknown proposal answer kind %q", msg.Kind))
@@ -849,8 +880,8 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	if msg.Proposal == nil {
 		return burn("refused", errors.New("approval carries no signed proposal scope"))
 	}
-	if msg.Update != nil {
-		return burn("refused", errors.New("grant approval also carries an update object; ambiguous kinds refuse"))
+	if msg.Update != nil || msg.Exec != nil {
+		return burn("refused", errors.New("grant approval also carries an update/exec object; ambiguous kinds refuse"))
 	}
 	signed := msg.Proposal
 	if violations := subsetViolations(signed, p.grant, now); len(violations) > 0 {
@@ -981,6 +1012,16 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 	for _, g := range revoked {
 		ids = append(ids, g.ID)
 	}
+	// phase 3: revoke-all also revokes every exec grant and kills
+	// every running exec job; a revoke that left a training run
+	// alive would not be a revoke.
+	execRevoked, execExpired := a.exec.revokeAll()
+	a.auditExecExpired(execExpired)
+	execIDs := []string{}
+	for _, g := range execRevoked {
+		execIDs = append(execIDs, g.ID)
+	}
+	killedJobs := a.killAllExecJobs("revoke_all", "oz-phone-passkey")
 	cancelled := ""
 	if s.pending != nil {
 		cancelled = s.pending.requestID
@@ -995,10 +1036,11 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 		Reason: "signed revoke-all from phone",
 		Args: map[string]any{
 			"source": source, "key_name": ap.Name, "revoked": strings.Join(ids, ","),
+			"revoked_exec": strings.Join(execIDs, ","), "killed_exec_jobs": strings.Join(killedJobs, ","),
 			"cancelled_request": cancelled, "assertion_hash": assertionHash(*msg.Assertion),
 		},
 	})
-	return map[string]any{"status": "revoked_all", "revoked": ids, "cancelled_request": cancelled, "key_name": ap.Name}, nil
+	return map[string]any{"status": "revoked_all", "revoked": ids, "revoked_exec": execIDs, "killed_exec_jobs": killedJobs, "cancelled_request": cancelled, "key_name": ap.Name}, nil
 }
 
 // --- enrollment ceremony ---
