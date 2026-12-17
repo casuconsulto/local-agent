@@ -231,6 +231,15 @@ expiry, audit arc), windows acl behavior of the admin token file,
 and junction escapes on ntfs. those wait for oz at the machine;
 nothing was installed on the Lenovo from the vm.
 
+amended Dec 16, 2026 (evening): phase 3 exec cut, oz ruling relayed
+from cloud-box chat: "we should just build the exec layer for the
+local agent" — no routing around the gate with ssh or one-pastes.
+first consumer is lora training on the Lenovo (65-119min cpu), so
+exec is a job model, not a synchronous call. this supersedes the
+earlier section 5 exec sketch (C+U+D plus shell form): exec is its
+own proposal kind with program+argv allowlist entries, no shell
+form at all in v1.
+
 ## 1. purpose
 
 let tacitus run commands and inspect files on oz's local machine (first
@@ -1015,23 +1024,84 @@ remove files whose audit-ledger provenance proves the agent created
 them create-only inside transient scope. `file_delete` semantics
 for everything else are unchanged.
 
-### exec — the honest exception
+### exec — program allowlist jobs (phase 3, oz ruling Dec 16, 2026)
 
 generic command execution cannot be classified into C/U/D; a shell
-can do all three. so:
+can do all three. the earlier sketch (C+U+D grant plus optional
+shell form) is superseded: that shape grants a general shell with
+extra steps. instead exec is its own proposal kind (`kind:"exec"`,
+signed approval carries an `exec` object; kind confusion with file
+grants and updates refuses both ways) whose scope is a list of
+exact program entries. resting R exposes none of the exec tools;
+`exec_propose` is always exposed like the other proposal tools
+(R is 13 tools from phase 3) and exposes/issues nothing.
 
-- `exec` is exposed only under a grant covering **all of C, U, and D**
-  plus the `exec` tool named in the grant. anything less, and the
-  tool does not exist in the list.
-- argv form by default (`program` + `args` array, no shell parsing).
-  shell form (`powershell -Command ...`) requires `"shell": true` in
-  the grant.
-- cwd must be inside a granted path. timeout required (default 60s,
-  max 10m). stdout/stderr capped and truncated with a marker. exit
-  code returned. environment is a clean allowlist, not oz's full
-  user environment.
-- every exec lands in the audit log with full argv. no exceptions,
-  including refused ones.
+grant shape (canonical bytes fixture-pinned, every field explicit):
+
+- `entries`: 1-8 entries, each `{program, args, env}`. `program`
+  is an absolute path to an existing file, canonicalized at
+  issuance. `args` is an argv template: each element is either a
+  literal string (exact match, the default and preferred form) or
+  a typed slot object — `{"slot":name,"kind":"enum","values":[...]}`,
+  `{"slot":name,"kind":"int","min":n,"max":n}`, or
+  `{"slot":name,"kind":"path","under":<dir>}` (value must
+  canonicalize inside `under`, which must be inside the cwd scope).
+  no free-string slot in v1: anything the caller can vary is
+  enumerated, bounded, or path-confined, and oz sees the slot
+  definition in the signed bytes. `env` is a list of environment
+  variable NAMES the job may inherit from the agent process
+  environment, on top of a small built-in set (systemroot, windir,
+  temp, tmp, path, pathext, number_of_processors, os on windows;
+  path, home, tmpdir, lang elsewhere). caller never supplies env
+  values in v1 — no secret injection surface.
+- `cwd`: one existing directory inside the allow roots (never the
+  agent config/audit tree, credential stores, whole profile, or a
+  volume root). every job runs there; no per-call cwd.
+- `max_job_seconds`: per-job duration cap, hard maximum 14400 (4h).
+  `max_concurrent`: 1-2. grant ttl (window in which new jobs may
+  start) keeps the normal caps (default 30m, phone max 60m).
+- `reason`, `id`, `issued_at/by`, `expires_at` as grants.
+
+job model: `exec_start` (entry index + slot values + confirm +
+reason) returns a job id immediately. `exec_status`, `exec_output`
+(tail read, capped 64kb per call, offset paging), and `exec_kill`
+are exposed under the same grant. a job authorized at start
+survives grant expiry and runs to its `max_job_seconds` cap —
+training runs longer than any sane grant ttl, and re-approving
+mid-run helps no one; grant expiry stops new starts, and the exec
+tools vanish from tools/list at expiry except that status/output/
+kill for a still-running job remain exposed until it ends (oz and
+tacitus must always be able to see and stop what is running).
+signed revoke-all kills running jobs; local revoke-all likewise.
+stdin is closed (no input surface). stdout+stderr merge to a log
+file in the agent data dir, capped at 64mb (beyond that, output is
+discarded and a truncation marker is recorded; the job is not
+killed for being chatty). timeout at `max_job_seconds` kills the
+process tree. audit: proposal, issuance, start (full argv, argv
+hash, cwd, entry), exit (code, duration), kill, timeout, refusals
+— full argv, no exceptions.
+
+hard caps the signature cannot override: program exists and is
+absolute; shell interpreters refused outright in v1 (cmd,
+powershell, pwsh, bash, sh, wsl, cscript, wscript, mshta,
+rundll32, regsvr32 by basename); cwd as above; entries/slots/env
+bounded; max_job_seconds <= 4h; concurrency <= 2. interpreters
+that are legitimate programs (python, node, ruby, perl, php,
+java) are allowed only as named entries with constrained args,
+and the approve page red-banners them: an interpreter with a
+script path arg is code execution of that script, and `-c`-style
+args would be arbitrary code — literal args make that visible in
+the signed scope, which is the point.
+
+what exec does NOT confine, stated plainly on the approve page:
+this is an allowlist boundary, not a sandbox. a running program
+can do anything the service account can do — read/write outside
+cwd, use the network, spawn children. windows job-object limits
+(process count, memory) apply where feasible; there is no
+filesystem or network confinement in v1. oz approves a program
+plus exact argv, trusting that program; the gate makes the trust
+explicit, narrow, mortal, and audited, it does not make an
+untrusted program safe.
 
 ### screenshot — gated, not R (amended Dec 14, 2026)
 
