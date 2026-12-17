@@ -925,9 +925,10 @@ never depends on inheritance propagation to a file copied before
 the dir acl was set. config.json stays read-only for the service;
 update never touches config (and adds no config fields, so a
 rollback target still parses the config — unknown fields refuse).
-bootstrap is oz's one-time elevated install of v0.3.3-phase2b2;
-until that lands, the running binary has no update tool and
-nothing here is live.
+bootstrap is oz's one-time elevated install (v0.4.0-phase3-exec
+carries 2b.2 and phase 3 exec together; the v0.3.3 paste is
+superseded, do not install it first); until that lands, the
+running binary has no update tool and nothing here is live.
 
 break-glass, in order: the signed message can travel by hand —
 `approve submit --file` (admin channel, identical verification)
@@ -1363,8 +1364,8 @@ be written, mutations refuse (principle 6).
   silent, never unapproved, never from anywhere but this repo's
   releases. the manual path (release zip + elevated `install.ps1`,
   checksum-verified by hand) remains bootstrap and break-glass;
-  oz's one-time elevated install of v0.3.3-phase2b2 sets the acls
-  the swap needs. version is reported by `health` so tacitus can
+  oz's one-time elevated install of v0.4.0-phase3-exec (2b.2 +
+  exec in one paste) sets the acls the swap needs. version is reported by `health` so tacitus can
   see drift.
 - uninstall removes the service and serve config; audit log and trash
   are kept unless oz says purge.

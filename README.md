@@ -51,8 +51,9 @@ logic + fake relay for proposal/render/sign/verify/apply-refusal,
 kind confusion both ways, replay, shared cooldown; approved-apply
 success (linux swap, rollback, hash mismatch) at go-test level via
 the internal fetcher seam, labeled in-file. oz's one-time elevated
-install of this version is pending and bootstraps the acls the swap
-needs; the same-version rollback-flagged reinstall is the first
+install bootstraps the acls the swap needs (superseded as a separate
+paste by phase 3 below: v0.4.0 carries this and exec together, one
+install); the same-version rollback-flagged reinstall is the first
 drill after it. spec section 4 has the full design. phase 3
 (v0.4.0-phase3-exec, released; relay exec mailbox + approve-page
 exec card deployed, not yet live on the Lenovo) adds exec as a
@@ -333,8 +334,9 @@ purges them.
 
 ## known limits
 
-- phase 2b.2 live proof is owed: oz's elevated bootstrap install of
-  v0.3.3-phase2b2, then the same-version rollback-flagged reinstall
+- phase 2b.2 + phase 3 live proof is owed: oz's elevated bootstrap
+  install of v0.4.0-phase3-exec (carries both), then the same-version
+  rollback-flagged reinstall
   drill (windows rename-running-exe + service failure-action restart
   + helper rollback are compile-/linux-proven only until then).
   windows-specific proof outstanding: admin token file acl behavior,
