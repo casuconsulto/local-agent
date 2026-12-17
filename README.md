@@ -55,8 +55,11 @@ install bootstraps the acls the swap needs (superseded as a separate
 paste by phase 3 below: v0.4.0 carries this and exec together, one
 install); the same-version rollback-flagged reinstall is the first
 drill after it. spec section 4 has the full design. phase 3
-(v0.4.0-phase3-exec, released; relay exec mailbox + approve-page
-exec card deployed, not yet live on the Lenovo) adds exec as a
+(v0.4.0-phase3-exec live on the Lenovo Dec 16, 2026 via
+phone-approved self-update; v0.4.1-phase3-exec fixes the windows
+page-echo path-form refusal that killed the first exec drill —
+field diffs now compare canonical form, exact drill payload
+pinned) adds exec as a
 program-allowlist job model, not a shell: `exec_propose` proposes
 1-8 exact program entries (literal argv or typed enum/int/path
 slots, env names to inherit), one cwd inside the allow roots,

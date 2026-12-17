@@ -256,12 +256,21 @@ one real bug found by the proof and fixed before release:
 posix shells (dash/ash/zsh/fish/ksh/mksh/csh/tcsh) now refuse,
 and both the proposed name and the resolved target are checked
 (section 5). release v0.4.0-phase3-exec published (slim zip, same
-shape as 2b.2). still owed: oz's one elevated install (this
-version carries the 2b.2 self-update bootstrap acls and exec
-together — one paste, not two), then the same-version
-rollback-flagged reinstall drill, then a first exec drill
-(narrow program entry approved from the phone, job run/output/
-kill) proving windows job-object tree kill on the Lenovo.
+shape as 2b.2). live on the Lenovo Dec 16, 2026 via phone-approved
+self-update from v0.3.3 (real version jump; no elevated paste
+needed). first exec drill (ping.exe, int slot, cwd Downloads)
+refused twice after phone approval: the page echoes the exec
+object parsed from canonical bytes (windows paths lowercased,
+forward slashes) and execFieldDiffs compared raw strings against
+the pending grant's canonicalize() form (mixed case, backslashes),
+so cwd+entries always differed on windows; posix proofs passed
+because posix canonical form is the stored form. fixed in
+v0.4.1-phase3-exec: field diffs compare canonical form
+(canonicalExecEntries shared with canonical bytes), exact drill
+payload pinned page+agent byte-identical. still owed: first exec
+drill approved from the phone (job run/output/kill) proving
+windows job-object tree kill on the Lenovo, after the v0.4.1
+self-update.
 
 ## 1. purpose
 

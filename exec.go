@@ -253,8 +253,27 @@ func (g *execGrant) canonicalBytesFor(windows bool) []byte {
 	b.WriteString("{")
 	fmt.Fprintf(&b, `"action":%s,`, jsonString(g.Action))
 	fmt.Fprintf(&b, `"cwd":%s,`, jsonString(normalizeCanonicalPath(g.Cwd, windows)))
-	b.WriteString(`"entries":[`)
-	for i, e := range g.Entries {
+	fmt.Fprintf(&b, `"entries":%s,`, canonicalExecEntries(g.Entries, windows))
+	fmt.Fprintf(&b, `"expires_at":%s,`, jsonString(g.ExpiresAt.UTC().Format(time.RFC3339)))
+	fmt.Fprintf(&b, `"id":%s,`, jsonString(g.ID))
+	fmt.Fprintf(&b, `"issued_at":%s,`, jsonString(g.IssuedAt.UTC().Format(time.RFC3339)))
+	fmt.Fprintf(&b, `"issued_by":%s,`, jsonString(g.IssuedBy))
+	fmt.Fprintf(&b, `"max_concurrent":%d,`, g.MaxConcurrent)
+	fmt.Fprintf(&b, `"max_job_seconds":%d,`, g.MaxJobSeconds)
+	fmt.Fprintf(&b, `"node_id":%s,`, jsonString(g.NodeID))
+	fmt.Fprintf(&b, `"reason":%s`, jsonString(g.Reason))
+	b.WriteString("}")
+	return []byte(b.String())
+}
+
+// canonicalExecEntries is the entries array exactly as canonical
+// bytes carry it: program/under paths normalized, env sorted/deduped,
+// nil args/env as []. shared by canonicalBytesFor and the signed-vs-
+// pending comparison, so the two can never disagree on form.
+func canonicalExecEntries(entries []execEntry, windows bool) string {
+	var b strings.Builder
+	b.WriteString("[")
+	for i, e := range entries {
 		if i > 0 {
 			b.WriteString(",")
 		}
@@ -269,17 +288,8 @@ func (g *execGrant) canonicalBytesFor(windows bool) []byte {
 			jsonStringArray(sortedDedup(e.Env)),
 			jsonString(normalizeCanonicalPath(e.Program, windows)))
 	}
-	b.WriteString("],")
-	fmt.Fprintf(&b, `"expires_at":%s,`, jsonString(g.ExpiresAt.UTC().Format(time.RFC3339)))
-	fmt.Fprintf(&b, `"id":%s,`, jsonString(g.ID))
-	fmt.Fprintf(&b, `"issued_at":%s,`, jsonString(g.IssuedAt.UTC().Format(time.RFC3339)))
-	fmt.Fprintf(&b, `"issued_by":%s,`, jsonString(g.IssuedBy))
-	fmt.Fprintf(&b, `"max_concurrent":%d,`, g.MaxConcurrent)
-	fmt.Fprintf(&b, `"max_job_seconds":%d,`, g.MaxJobSeconds)
-	fmt.Fprintf(&b, `"node_id":%s,`, jsonString(g.NodeID))
-	fmt.Fprintf(&b, `"reason":%s`, jsonString(g.Reason))
-	b.WriteString("}")
-	return []byte(b.String())
+	b.WriteString("]")
+	return b.String()
 }
 
 func (g *execGrant) canonicalHash() string {
@@ -793,7 +803,19 @@ func (a *agent) execProposalViewLocked(p *pendingProposal) map[string]any {
 // from the pending proposal. exec has no narrowing in v1 (like
 // update): any diff is a different allowlist than the one proposed.
 // canonical-byte equality is the backstop in applySignedExecLocked.
+//
+// paths compare in canonical form, never raw: the page echoes the
+// exec object parsed from the canonical bytes, where windows paths
+// are lowercased with forward slashes (c:/users/oz/downloads), while
+// the pending grant stores canonicalize() output (C:\Users\oz\
+// Downloads). raw comparison refused every windows exec approval
+// (dec 16 drill, twice) while posix integration proofs passed,
+// because posix canonical form is the stored form.
 func execFieldDiffs(signed, pending *execGrant) []string {
+	return execFieldDiffsFor(signed, pending, runtime.GOOS == "windows")
+}
+
+func execFieldDiffsFor(signed, pending *execGrant, windows bool) []string {
 	var out []string
 	cmp := func(name string, same bool) {
 		if !same {
@@ -801,7 +823,8 @@ func execFieldDiffs(signed, pending *execGrant) []string {
 		}
 	}
 	cmp("action", signed.Action == pending.Action)
-	cmp("cwd", signed.Cwd == pending.Cwd)
+	cmp("cwd", normalizeCanonicalPath(signed.Cwd, windows) ==
+		normalizeCanonicalPath(pending.Cwd, windows))
 	cmp("expires_at", signed.ExpiresAt.UTC().Truncate(time.Second).Equal(pending.ExpiresAt))
 	cmp("id", signed.ID == pending.ID)
 	cmp("issued_at", signed.IssuedAt.UTC().Truncate(time.Second).Equal(pending.IssuedAt))
@@ -810,9 +833,8 @@ func execFieldDiffs(signed, pending *execGrant) []string {
 	cmp("max_job_seconds", signed.MaxJobSeconds == pending.MaxJobSeconds)
 	cmp("node_id", signed.NodeID == pending.NodeID)
 	cmp("reason", signed.Reason == pending.Reason)
-	signedEntries, _ := json.Marshal(signed.Entries)
-	pendingEntries, _ := json.Marshal(pending.Entries)
-	cmp("entries", string(signedEntries) == string(pendingEntries))
+	cmp("entries", canonicalExecEntries(signed.Entries, windows) ==
+		canonicalExecEntries(pending.Entries, windows))
 	return out
 }
 
