@@ -54,8 +54,8 @@ the internal fetcher seam, labeled in-file. oz's one-time elevated
 install of this version is pending and bootstraps the acls the swap
 needs; the same-version rollback-flagged reinstall is the first
 drill after it. spec section 4 has the full design. phase 3
-(v0.4.0-phase3-exec, agent core built; relay/approve-page slice
-parallel, not yet live on the Lenovo) adds exec as a
+(v0.4.0-phase3-exec, released; relay exec mailbox + approve-page
+exec card deployed, not yet live on the Lenovo) adds exec as a
 program-allowlist job model, not a shell: `exec_propose` proposes
 1-8 exact program entries (literal argv or typed enum/int/path
 slots, env names to inherit), one cwd inside the allow roots,
@@ -71,6 +71,15 @@ grant expiry to its duration cap, with status/output/kill exposed
 while it runs; revoke (local or signed revoke-all) kills running
 jobs. allowlist boundary, not a sandbox: a running program can do
 anything the service account can do. spec section 5 has the design.
+integration proof: `integration/phase3-exec-proof.mjs`, 72 checks —
+real binary + page logic + fake relay + real node jobs (caps,
+propose-exposes-nothing, exact card, approve, run/output,
+disallowed entry/slot refusals, kind confusion both ways, replay,
+revoke-all kills running job, tools vanish), labeled in-file;
+phase2b (50) and phase2b2 (56) proofs still green. one elevated
+install of this version bootstraps 2b.2 self-update and exec
+together; the same-version reinstall drill and a first phone-
+approved exec job on the Lenovo are still owed.
 
 ## how it fits together
 
@@ -343,6 +352,6 @@ purges them.
   verification is O(n) at startup and on demand.
 - `process_list` cpu/start data is best-effort per os; command lines
   are never returned in this build.
-- no tray (phase 3), no exec or screenshot (later cuts). if tacitus
+- no tray, no screenshot (later cuts). if tacitus
   needs a write, it asks oz, and oz issues a grant locally or approves
   the exact proposed scope from his phone.

@@ -76,6 +76,11 @@ var execShellBasenames = map[string]bool{
 	"cmd": true, "powershell": true, "pwsh": true, "bash": true,
 	"sh": true, "wsl": true, "cscript": true, "wscript": true,
 	"mshta": true, "rundll32": true, "regsvr32": true,
+	// posix shells: /bin/sh resolving to dash slipped the original
+	// list in the phase 3 integration proof (slice 3) -- a shell is
+	// a shell on any node this agent runs on.
+	"dash": true, "ash": true, "zsh": true, "fish": true,
+	"ksh": true, "mksh": true, "csh": true, "tcsh": true,
 }
 
 // execScriptExtensions are shell-script program forms refused the
@@ -341,9 +346,9 @@ func shellProgramRefusal(canonProgram string) string {
 }
 
 // validateExecProgram canonicalizes and checks one entry program:
-// absolute, existing file, not a shell form. resolution happens
-// before the basename check so a symlink/junction to a shell refuses
-// by its target's name.
+// absolute, existing file, not a shell form. both names are checked:
+// the name as proposed (a symlink/copy NAMED sh refuses) and the
+// resolved target (a symlink TO bash/dash refuses by its target).
 func validateExecProgram(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errors.New("exec entry program is empty")
@@ -365,6 +370,9 @@ func validateExecProgram(p string) (string, error) {
 	}
 	if info.IsDir() {
 		return "", fmt.Errorf("exec entry program %q is a directory", p)
+	}
+	if why := shellProgramRefusal(expanded); why != "" {
+		return "", errors.New(why)
 	}
 	if why := shellProgramRefusal(canon); why != "" {
 		return "", errors.New(why)

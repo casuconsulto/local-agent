@@ -189,10 +189,10 @@ function makeFakeRelay(relayKey) {
     // agent routes
     if (req.method === "POST" && path === "/proposals") {
       // mirror prod relay kind validation: top-level and proposal.kind
-      // (absent = grant) must agree and be grant|update.
+      // (absent = grant) must agree and be grant|update|exec.
       const kinds = [body.kind, body.proposal?.kind].filter((k) => k !== undefined && k !== null);
-      if (kinds.some((k) => !["grant", "update"].includes(k)) || new Set(kinds).size > 1) {
-        return send(400, { ok: false, error: "proposal kind must be grant or update" });
+      if (kinds.some((k) => !["grant", "update", "exec"].includes(k)) || new Set(kinds).size > 1) {
+        return send(400, { ok: false, error: "proposal kind must be grant, update, or exec" });
       }
       const ex = proposals.get(body.request_id);
       proposals.set(body.request_id, { payload: body, response: ex?.response ?? null });
@@ -276,6 +276,8 @@ class El {
     this.classList = { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } };
   }
   addEventListener(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
+  querySelector(sel) { return el(sel); }
+  querySelectorAll() { return []; }
   async click() { for (const fn of this.handlers.click || []) await fn(); }
   scrollIntoView() {}
 }
@@ -287,6 +289,10 @@ async function loadPage(search, fakeBase) {
   globalThis.document = {
     querySelector: (sel) => el(sel),
     querySelectorAll: () => [],
+    // deck.js home surface (card bus) registers visibilitychange;
+    // the shim never fires it, home render just must not throw.
+    addEventListener: () => {},
+    hidden: false,
   };
   globalThis.location = { search };
   globalThis.localStorage = { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = v; } };
@@ -330,7 +336,7 @@ const releaseURL = (v) =>
 function resolveGo() {
   const explicit = opt("--go", process.env.GO || "");
   if (explicit) return explicit;
-  const toolchain = join(homedir(), "workspace", "toolchains", "go1.23.4", "bin", "go");
+  const toolchain = join(homedir(), "workspace", "toolchains", "go1.27.5", "bin", "go");
   return existsSync(toolchain) ? toolchain : "go";
 }
 const goBin = resolveGo();
@@ -452,8 +458,8 @@ try {
   }
 
   const names0 = await toolNames();
-  check("R mode: 12 tools incl update_propose, no write tools",
-    names0.length === 12 && names0.includes("update_propose") &&
+  check("R mode: 13 tools incl update_propose, no write tools",
+    names0.length === 13 && names0.includes("update_propose") &&
     names0.includes("grant_propose") && !names0.includes("file_delete"),
     names0.join(","));
 
@@ -481,8 +487,12 @@ try {
     enrollCode === 0 && enrollOut.includes("enrolled and active"), enrollOut.slice(-300));
 
   // --- hard caps at propose time (refusals record no proposal) ---
+  // newer than whatever is running (hardcoding 0.3.4 broke when
+  // phase 3 shipped 0.4.0: rollback-flagged 0.3.4 became legit).
+  const newerVersion = currentVersion.replace(/^(\d+)\.(\d+)\.(\d+).*$/,
+    (_, a, b, c) => `${a}.${b}.${Number(c) + 1}-phase2b2proof`);
   const updateArgs = (over) => ({
-    version: "0.3.4-phase2b2proof", url: releaseURL("0.3.4-phase2b2proof"),
+    version: newerVersion, url: releaseURL(newerVersion),
     zip_sha256: FAKE_ZIP_HASH, exe_sha256: FAKE_EXE_HASH,
     changelog: "phase 2b.2 proof update", ...over,
   });
@@ -494,7 +504,7 @@ try {
     ["rollback-flagged newer version refused",
       updateArgs({ rollback: true })],
     ["url tag not naming version refused",
-      updateArgs({ url: releaseURL("0.3.5-phase2b2proof") })],
+      updateArgs({ url: releaseURL("9.9.9-phase2b2proof") })],
     ["non-github url refused",
       updateArgs({ url: "https://example.com/local-agent-windows-amd64.zip" })],
     ["malformed zip hash refused",
@@ -542,7 +552,7 @@ try {
     payloadA.proposal?.action === "update",
     JSON.stringify({ kind: payloadA.kind, inner: payloadA.proposal?.kind }));
   check("proposal alone exposes no write tools, mode R",
-    (await toolNames()).length === 12 && (await healthz()).mode === "R");
+    (await toolNames()).length === 13 && (await healthz()).mode === "R");
   const stPending = await statusOf(pA.request_id);
   check("grant_status reports pending update with version/rollback",
     stPending.status === "pending" && stPending.kind === "update" &&
@@ -587,7 +597,7 @@ try {
   check("no swap: binary bytes unchanged, same version/mode/tools",
     sha256(readFileSync(bin)).toString("hex") === binHashBefore &&
     (await healthz()).version === currentVersion &&
-    (await healthz()).mode === "R" && (await toolNames()).length === 12);
+    (await healthz()).mode === "R" && (await toolNames()).length === 13);
 
   // exact replay through admin submit (paste fallback, same verifier)
   const replayFile = join(tmp, "replay.json");
@@ -628,7 +638,7 @@ try {
   }
   const stB = await waitStatus(pB.request_id, (s) => s.status === "refused");
   check("signed update cannot answer grant proposal: refused, no grant, no tools",
-    stB.kind === "grant" && (await toolNames()).length === 12 &&
+    stB.kind === "grant" && (await toolNames()).length === 13 &&
     !(await toolNames()).includes("file_delete"), JSON.stringify(stB));
 
   // --- kind confusion 2: signed grant approval answering an update ---
@@ -654,7 +664,7 @@ try {
   check("signed grant approval cannot answer update proposal: refused, no swap",
     stC.kind === "update" &&
     sha256(readFileSync(bin)).toString("hex") === binHashBefore &&
-    (await toolNames()).length === 12, JSON.stringify(stC));
+    (await toolNames()).length === 13, JSON.stringify(stC));
 
   // --- signed denial of an update + shared cooldown ---
   const pD = structured(await propose("update_propose", updateArgs({
@@ -684,8 +694,8 @@ try {
   check("update proposal inside its own denial cooldown refuses",
     coolUpdate.isError === true && JSON.stringify(coolUpdate).includes("cooldown"),
     JSON.stringify(coolUpdate).slice(0, 200));
-  check("mode R at end, 12 tools, binary unchanged",
-    (await healthz()).mode === "R" && (await toolNames()).length === 12 &&
+  check("mode R at end, 13 tools, binary unchanged",
+    (await healthz()).mode === "R" && (await toolNames()).length === 13 &&
     sha256(readFileSync(bin)).toString("hex") === binHashBefore);
   check("fake relay saw no agent auth failures", relay.authFailures === 0,
     String(relay.authFailures));

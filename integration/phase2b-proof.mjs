@@ -262,6 +262,8 @@ class El {
     this.classList = { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } };
   }
   addEventListener(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
+  querySelector(sel) { return el(sel); }
+  querySelectorAll() { return []; }
   async click() { for (const fn of this.handlers.click || []) await fn(); }
   scrollIntoView() {}
 }
@@ -273,6 +275,10 @@ async function loadPage(search, fakeBase) {
   globalThis.document = {
     querySelector: (sel) => el(sel),
     querySelectorAll: () => [],
+    // deck.js home surface (card bus) registers visibilitychange;
+    // the shim never fires it, home render just must not throw.
+    addEventListener: () => {},
+    hidden: false,
   };
   globalThis.location = { search };
   globalThis.localStorage = { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = v; } };
@@ -324,8 +330,8 @@ try {
   if (!bin) {
     bin = join(tmp, "local-agent");
     const goBin = process.env.GO ||
-      (existsSync(join(process.env.HOME || "", "workspace", "toolchains", "go1.23.4", "bin", "go"))
-        ? join(process.env.HOME, "workspace", "toolchains", "go1.23.4", "bin", "go") : "go");
+      (existsSync(join(process.env.HOME || "", "workspace", "toolchains", "go1.27.5", "bin", "go"))
+        ? join(process.env.HOME, "workspace", "toolchains", "go1.27.5", "bin", "go") : "go");
     execFileSync(goBin, ["build", "-o", bin, "."], { cwd: repo, stdio: "inherit" });
   }
   const version = execFileSync(bin, ["version"], { encoding: "utf8" }).trim();
@@ -380,8 +386,8 @@ try {
   const structured = (r) => r.structuredContent;
 
   const names0 = await toolNames();
-  check("R mode: 12 tools, no write tools",
-    names0.length === 12 && !names0.includes("file_delete") && names0.includes("grant_propose") && names0.includes("update_propose"),
+  check("R mode: 13 tools, no write tools",
+    names0.length === 13 && !names0.includes("file_delete") && names0.includes("grant_propose") && names0.includes("update_propose"),
     names0.join(","));
 
   // page render fixture check (canonical fixture vector, hard-delete):
@@ -471,7 +477,7 @@ try {
       (process.platform === "win32" ? "windows" : "posix"),
     relay.proposals.get(p1.request_id).payload.path_normalization);
   const namesPending = await toolNames();
-  check("proposal alone exposes no write tools", namesPending.length === 12 && !namesPending.includes("file_delete"));
+  check("proposal alone exposes no write tools", namesPending.length === 13 && !namesPending.includes("file_delete"));
 
   $ = await loadPage("?request=" + p1.request_id, fakeBase);
   await waitFor("proposal render", () => $("#proposal").innerHTML.includes("grant proposal"));
@@ -528,7 +534,7 @@ try {
   await statusOf("");
   const namesAfterRevoke = await toolNames();
   check("revoke-all collected on grant_status cycle: tools vanish, mode R",
-    namesAfterRevoke.length === 12 && !namesAfterRevoke.includes("file_delete") && (await healthz()).mode === "R",
+    namesAfterRevoke.length === 13 && !namesAfterRevoke.includes("file_delete") && (await healthz()).mode === "R",
     namesAfterRevoke.join(","));
 
   // --- proposal 2: replay captured approval into a fresh proposal ---
@@ -547,7 +553,7 @@ try {
     return s.status === "refused" && s;
   });
   check("replayed approval against fresh proposal refuses, nonce burned", !!st2);
-  check("no tools after replay refusal", (await toolNames()).length === 12);
+  check("no tools after replay refusal", (await toolNames()).length === 13);
 
   // --- proposal 3: scope edited after signing ---
   const p3 = structured(await propose({
@@ -571,7 +577,7 @@ try {
   });
   check("scope edited after signing refuses through relay path", !!st3);
   check("no tools after tamper refusal, outside file survives",
-    (await toolNames()).length === 12 && existsSync(join(downloads, "other.txt")));
+    (await toolNames()).length === 13 && existsSync(join(downloads, "other.txt")));
 
   // --- proposal 4: signed denial + cooldown ---
   const p4 = structured(await propose({
@@ -594,7 +600,7 @@ try {
   });
   check("proposal inside denial cooldown refuses",
     p5.isError === true && JSON.stringify(p5).includes("cooldown"), JSON.stringify(p5).slice(0, 200));
-  check("mode R at end, 12 tools", (await healthz()).mode === "R" && (await toolNames()).length === 12);
+  check("mode R at end, 13 tools", (await healthz()).mode === "R" && (await toolNames()).length === 13);
   check("fake relay saw no agent auth failures", relay.authFailures === 0, String(relay.authFailures));
   check("authenticator ceremonies: 1 create + assertions",
     authenticator.ceremonies[0] === "create" && authenticator.ceremonies.filter((c) => c === "get").length >= 4,

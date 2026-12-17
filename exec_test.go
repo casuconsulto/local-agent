@@ -249,7 +249,7 @@ func TestExecCaps(t *testing.T) {
 	}
 	// shell interpreters refuse by basename, including via symlink
 	// and script extensions.
-	for _, name := range []string{"bash", "sh", "cmd.exe", "powershell.exe", "pwsh", "wsl.exe", "rundll32.exe", "run.bat", "x.ps1"} {
+	for _, name := range []string{"bash", "sh", "dash", "zsh", "fish", "cmd.exe", "powershell.exe", "pwsh", "wsl.exe", "rundll32.exe", "run.bat", "x.ps1"} {
 		p := filepath.Join(rig.root, name)
 		writeFile(t, p, "echo hi\n")
 		req := base
@@ -266,6 +266,16 @@ func TestExecCaps(t *testing.T) {
 			if _, err := rig.agent.caps.validateAndBuildExec(req, "oz-local-cli", "test-node", time.Now()); err == nil {
 				t.Fatal("symlink to bash accepted as program")
 			}
+		}
+	}
+	// a symlink NAMED sh pointing at an allowed program refuses by
+	// its proposed name too (both-names check, slice 3 proof find:
+	// /bin/sh -> dash originally slipped the basename list).
+	if link := filepath.Join(rig.root, "sh"); os.Symlink(base.Entries[0].Program, link) == nil {
+		req := base
+		req.Entries = []execEntry{{Program: link}}
+		if _, err := rig.agent.caps.validateAndBuildExec(req, "oz-local-cli", "test-node", time.Now()); err == nil {
+			t.Fatal("symlink named sh accepted as program")
 		}
 	}
 	// interpreter as named entry is allowed (python is the probe).
