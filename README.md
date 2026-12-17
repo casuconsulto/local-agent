@@ -29,11 +29,11 @@ enrolled, phone-approved narrow D grant, delete to trash,
 outside-scope refused). phase 2b.1 (v0.3.2-phase2b1) added the
 denial cooldown ladder, proposal/enrollment re-post healing, enroll
 re-prompt, terminal qr, and web-push doorbell (`approve
-notify-code`); relay push + page pwa shipped with it. exec and
-screenshot do not exist in this build. in R mode `tools/list` returns
-the 9 read tools plus `grant_propose`/`grant_status`/`update_propose`
-(12; a proposal exposes and issues nothing), and calling a write tool
-by name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
+notify-code`); relay push + page pwa shipped with it. screenshot
+does not exist in this build. in R mode `tools/list` returns
+the 9 read tools plus `grant_propose`/`grant_status`/`update_propose`/
+`exec_propose` (13; a proposal exposes and issues nothing), and
+calling a write or exec job tool by name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
 self-update: tacitus proposes an exact github release (version, url,
 zip + exe sha256, changelog), oz approves or denies by passkey, and
 only then does the agent download, verify both hashes, safe-extract,
@@ -53,7 +53,24 @@ success (linux swap, rollback, hash mismatch) at go-test level via
 the internal fetcher seam, labeled in-file. oz's one-time elevated
 install of this version is pending and bootstraps the acls the swap
 needs; the same-version rollback-flagged reinstall is the first
-drill after it. spec section 4 has the full design.
+drill after it. spec section 4 has the full design. phase 3
+(v0.4.0-phase3-exec, agent core built; relay/approve-page slice
+parallel, not yet live on the Lenovo) adds exec as a
+program-allowlist job model, not a shell: `exec_propose` proposes
+1-8 exact program entries (literal argv or typed enum/int/path
+slots, env names to inherit), one cwd inside the allow roots,
+`max_job_seconds` <= 14400, `max_concurrent` 1-2, for oz's passkey
+approval (or local issuance: `local-agent grant --exec-file
+exec.json`); shell interpreters refuse by basename. under a live
+exec grant, `exec_start` returns a job id immediately (stdin
+closed, scrubbed env, merged stdout+stderr to a 64MiB-capped log
+in the agent data dir), `exec_status`/`exec_output` (64KiB tail,
+offset paging)/`exec_kill` (process tree: windows job object /
+taskkill, linux process group) observe and stop it. a job survives
+grant expiry to its duration cap, with status/output/kill exposed
+while it runs; revoke (local or signed revoke-all) kills running
+jobs. allowlist boundary, not a sandbox: a running program can do
+anything the service account can do. spec section 5 has the design.
 
 ## how it fits together
 
@@ -85,12 +102,15 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 | `service_list` | os services and state |
 | `diagnose` | fixed catalog: `disk_suspects`, `recent_large_files`, `listening_ports` |
 | `grant_propose` | propose an exact grant scope for oz's phone approval; exposes/issues nothing |
-| `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant or update proposal (result carries `kind`) |
+| `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant, update, or exec proposal (result carries `kind`) |
 | `update_propose` | propose an exact self-update release for oz's phone approval; exposes/issues/downloads nothing |
+| `exec_propose` | propose an exact exec program allowlist for oz's phone approval; exposes/issues/runs nothing |
+| `exec_start` / `exec_status` / `exec_output` / `exec_kill` | job tools, only under a live exec grant (status/output/kill also while a job runs past grant expiry) |
 
 `diagnose` is where "run a command" lives in R mode: pre-vetted,
-fixed-argv diagnostics. no caller-supplied argv, no shell, ever, in
-this build. `disk_suspects` reports sizes only for its fixed catalog
+fixed-argv diagnostics. no caller-supplied argv and no shell in R;
+exec argv exists only as oz-approved allowlist templates under an
+exec grant. `disk_suspects` reports sizes only for its fixed catalog
 of cache/model/temp locations, some outside the allow roots; contents
 are never read through it and the denylist still binds. profile-relative
 suspects resolve against `profile_root` in config (oz's profile), not

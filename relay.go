@@ -39,7 +39,7 @@ import (
 //	redirects followed.
 //
 //	POST   {base}/local-agent/relay/v1/proposals
-//	       body: proposal view (kind grant|update, request_id,
+//	       body: proposal view (kind grant|update|exec, request_id,
 //	       node_id, proposal, canonical_bytes, canonical_hash,
 //	       nonce_b64url, challenge_b64url, expires_at, approval_url,
 //	       rp_id, origin, path_normalization windows|posix — the
@@ -50,7 +50,13 @@ import (
 //	       zip_sha256, exe_sha256, changelog, rollback) for the page
 //	       card; proposal.kind inside the proposal object matches
 //	       the top-level kind (relay validates, absent = grant).
-//	       the relay treats both kinds identically — store,
+//	       kind exec (phase 3) carries the signed exec allowlist
+//	       object under BOTH exec and proposal (proposal.kind =
+//	       "exec") plus flat summary fields (cwd, entries,
+//	       max_job_seconds, max_concurrent, reason,
+//	       grant_expires_at); canonical bytes/hash/challenge and
+//	       path_normalization as with grants. the relay treats all
+//	       kinds identically — store,
 //	       serve by request_id, collect the signed response — and
 //	       web push on proposal is the relay's slice.
 //	       2xx = stored. relay must expire the entry at expires_at
@@ -66,10 +72,12 @@ import (
 //	GET    {base}/local-agent/relay/v1/proposals/{request_id}/response
 //	       404 = no answer yet. 200 = signedMessage json
 //	       (kind approval|denial; an update approval is kind
-//	       approval carrying an update object, symmetric with a
-//	       grant approval's proposal object — the canonical
-//	       action="update" inside the signed bytes is the
-//	       authority). agent DELETEs the same url after
+//	       approval carrying an update object, an exec approval
+//	       kind approval carrying an exec object, symmetric with
+//	       a grant approval's proposal object — the canonical
+//	       action ("update"/"exec") inside the signed bytes is
+//	       the authority; denial is unchanged and answers any
+//	       proposal kind). agent DELETEs the same url after
 //	       processing, success or refusal; the nonce is burned either
 //	       way, so redelivery is harmless but pointless.
 //	POST   {base}/local-agent/relay/v1/enrollments

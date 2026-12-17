@@ -978,9 +978,9 @@ bounds the blast radius of a coerced or fat-fingered approval to
   an exact grant scope for oz to approve, narrow, or deny by passkey
   signature; poll its status. always exposed, not write tools, expose
   and issue nothing by themselves (section 4). `grant_status` is the
-  unified status tool: it reports grant and update proposals alike
-  by request id (the result carries `kind`). R is 12 tools from
-  phase 2b.2.
+  unified status tool: it reports grant, update, and exec proposals
+  alike by request id (the result carries `kind`). R was 12 tools
+  from phase 2b.2, 13 from phase 3 (`exec_propose`).
 - `update_propose` — phase 2b.2 signed self-update: propose an exact
   release (version, github release url, zip + exe sha256, changelog,
   optional rollback flag) for oz to approve or deny by passkey
@@ -1442,11 +1442,12 @@ be written, mutations refuse (principle 6).
 
 the gate is the product; tests target it first.
 
-- tools/list in R contains zero C/U/D/exec tools.
+- tools/list in R contains zero C/U/D tools and zero exec job tools
+  (`exec_propose` is always exposed, 13 in R from phase 3).
 - calling an unexposed tool in R refuses and audits.
-- grant with only U exposes U tools, not C or D; exec requires C+U+D
-  and the named tool (exec itself is a later cut; in 2a a grant
-  naming exec refuses as an unknown tool).
+- grant with only U exposes U tools, not C or D; a file grant naming
+  exec tools refuses as unknown, and an exec grant exposes no file
+  tools (phase 3 exec is its own kind, superseding the C+U+D sketch).
 - expired grant: tools disappear, in-flight scope refuses.
 - write outside granted paths refuses; junction escape refuses;
   `..` escape refuses; case-variant path is still caught.
@@ -1494,6 +1495,18 @@ the gate is the product; tests target it first.
   harness swaps a test binary, restarts it, sees boot-ok; a new
   binary that never proves health is rolled back to the previous
   one and the old version answers healthz.
+- exec (phase 3): allowed entry runs (linux); disallowed program
+  (shell basename, symlink to shell, script extension, relative,
+  missing), disallowed slot values (enum outside values, int out of
+  range, path escaping `under`), cwd outside allow roots, entries/
+  concurrency/duration over caps all refuse; timeout kills the tree;
+  log cap truncates with marker and discard count; output tail +
+  offset paging capped 64kb; concurrency cap refuses; job survives
+  grant expiry with status/output/kill exposed and start vanished;
+  local revoke, local revoke-all, and signed revoke-all kill running
+  jobs; kind confusion grant/update/exec refuses both ways; replayed
+  exec approval refuses; edited signed scope refuses; canonical exec
+  fixtures pin the bytes (independent python cross-check).
 - screenshot (phase 2.5): absent from tools/list in R, under a C
   grant that does not name it, and under a named grant with no
   `urls`; present only when verb, tool, paths, and urls all line up.

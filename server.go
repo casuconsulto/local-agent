@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.3.3-phase2b2"
+const version = "0.4.0-phase3-exec"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -213,7 +213,7 @@ func (s *server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": proto,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "local-agent", "version": version},
-			"instructions":    "gated local agent: read-only (R) by default. write tools appear in tools/list only while a live grant covers them. grants are issued by oz locally, or by oz's passkey signature over an exact scope proposed with grant_propose; agent self-updates likewise need oz's passkey signature over an exact release proposed with update_propose (ask oz in chat first; poll grant_status for either kind). this endpoint cannot issue, extend, or widen grants itself, and cannot update the agent itself.",
+			"instructions":    "gated local agent: read-only (R) by default. write tools appear in tools/list only while a live grant covers them. grants are issued by oz locally, or by oz's passkey signature over an exact scope proposed with grant_propose; agent self-updates likewise need oz's passkey signature over an exact release proposed with update_propose; exec is a program-allowlist job model (no shell) under its own grant kind proposed with exec_propose, job tools exec_start/exec_status/exec_output/exec_kill only under a live exec grant (status/output/kill while a job runs past expiry). ask oz in chat first, exact scope; poll grant_status for any kind. this endpoint cannot issue, extend, or widen grants itself, and cannot update the agent itself.",
 		}
 		s.respondAudited(w, req, "initialize", nil, result, nil, start)
 	case "ping":
