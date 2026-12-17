@@ -222,6 +222,11 @@ type pendingProposal struct {
 	exec      *execGrant
 	nonce     []byte
 	expiresAt time.Time
+	// intentID is set when this proposal originated as an api exec
+	// intent picked up outbound from the relay (relay.go), empty for
+	// inbound proposal tools. it is routing bookkeeping only: it is
+	// not in the canonical bytes and confers no authority.
+	intentID string
 }
 
 // canonicalBytes/Hash and summary dispatch on kind so expiry, denial,
@@ -265,11 +270,12 @@ type proposalOutcome struct {
 	status        string // approved | denied | expired | refused | revoked | update_failed
 	kind          string // grant | update | exec
 	version       string // update only
-	detail        string // update apply state / failure reason
+	detail        string // outcome detail: refusal reason, grant id, update apply state
 	denialText    string
 	grantID       string
 	keyName       string
 	canonicalHash string
+	intentID      string // api intent origin, when the proposal came from one
 	at            time.Time
 }
 
@@ -300,6 +306,11 @@ type approveState struct {
 	approversPath string
 	loadErr       error
 	burnedNonces  map[string]time.Time // revoke-all nonces, freshness-pruned
+	// intentOutcomes retains outcomes for api-intent proposals by
+	// request_id until the relay completion is acked, so a later
+	// proposal overwriting the single latest-outcome slot cannot
+	// strand an intent completion. pruned to a bounded size.
+	intentOutcomes map[string]*proposalOutcome
 }
 
 func newApproveState(cfg *config) *approveState {
@@ -333,6 +344,72 @@ func (s *approveState) activeApprovers() int {
 	return n
 }
 
+// setOutcomeLocked records the latest proposal outcome and, for
+// api-intent proposals, retains it by request_id until the relay
+// completion lands (relay.go forgets it then).
+func (s *approveState) setOutcomeLocked(o *proposalOutcome) {
+	s.outcome = o
+	if o.intentID == "" {
+		return
+	}
+	if s.intentOutcomes == nil {
+		s.intentOutcomes = map[string]*proposalOutcome{}
+	}
+	s.intentOutcomes[o.requestID] = o
+	// bounded retention: completions normally ack within one relay
+	// cycle; this only bounds a relay that stays down.
+	for len(s.intentOutcomes) > 128 {
+		var oldestID string
+		var oldestAt time.Time
+		for id, kept := range s.intentOutcomes {
+			if oldestID == "" || kept.at.Before(oldestAt) {
+				oldestID, oldestAt = id, kept.at
+			}
+		}
+		delete(s.intentOutcomes, oldestID)
+	}
+}
+
+// intentProposalOutcome returns the retained outcome for an
+// api-intent request, expiring the pending proposal first so a
+// lapsed intent proposal reports expired without waiting for a
+// status poll. nil while still pending (or unknown).
+func (a *agent) intentProposalOutcome(requestID string) *proposalOutcome {
+	s := a.approve
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.expirePendingLocked(s.now())
+	if o := s.intentOutcomes[requestID]; o != nil {
+		cp := *o
+		return &cp
+	}
+	if s.outcome != nil && s.outcome.requestID == requestID && s.outcome.intentID != "" {
+		cp := *s.outcome
+		return &cp
+	}
+	return nil
+}
+
+// forgetIntentOutcome drops the retained outcome after the relay
+// acks the intent completion.
+func (a *agent) forgetIntentOutcome(requestID string) {
+	s := a.approve
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.intentOutcomes, requestID)
+}
+
+// hasPendingProposal reports whether the single pending slot is
+// occupied (expiring a lapsed proposal first). intent pickup leaves
+// the queue untouched while this is true.
+func (a *agent) hasPendingProposal() bool {
+	s := a.approve
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.expirePendingLocked(s.now())
+	return s.pending != nil
+}
+
 // expirePendingLocked records a lapsed pending proposal as expired.
 // expiry is a denial by silence: R stays untouched, no cooldown (oz
 // never said no; he just was not there).
@@ -343,10 +420,11 @@ func (a *agent) expirePendingLocked(now time.Time) {
 	}
 	p := s.pending
 	s.pending = nil
-	s.outcome = &proposalOutcome{
+	s.setOutcomeLocked(&proposalOutcome{
 		requestID: p.requestID, status: "expired", kind: p.kind, version: p.version(),
+		detail: "proposal expired unanswered", intentID: p.intentID,
 		canonicalHash: p.canonicalHash(), at: now,
-	}
+	})
 	a.audit.append(auditEntry{
 		Event: "proposal_expired", Caller: "local-agent", Result: "ok",
 		Reason: "proposal expired unanswered: " + p.summary(),
@@ -516,6 +594,10 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 			out["cwd"] = s.pending.exec.Cwd
 			out["grant_expires_at"] = s.pending.exec.ExpiresAt.UTC().Format(time.RFC3339)
 		}
+		if s.pending.intentID != "" {
+			out["intent_id"] = s.pending.intentID
+			out["source"] = "api-intent"
+		}
 		return out
 	}
 	if s.outcome != nil && (requestID == "" || requestID == s.outcome.requestID) {
@@ -540,6 +622,10 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 		}
 		if s.outcome.keyName != "" {
 			out["key_name"] = s.outcome.keyName
+		}
+		if s.outcome.intentID != "" {
+			out["intent_id"] = s.outcome.intentID
+			out["source"] = "api-intent"
 		}
 		// an approved update that has since swapped and restarted is
 		// answered by the markers even if this process still holds
@@ -678,10 +764,11 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	p := s.pending
 	s.pending = nil
 	burn := func(status string, err error) (map[string]any, error) {
-		s.outcome = &proposalOutcome{
+		s.setOutcomeLocked(&proposalOutcome{
 			requestID: p.requestID, status: status, kind: p.kind, version: p.version(),
+			detail: err.Error(), intentID: p.intentID,
 			canonicalHash: p.canonicalHash(), at: now,
-		}
+		})
 		a.audit.append(auditEntry{
 			Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
 			Reason: err.Error() + " (nonce burned)",
@@ -765,10 +852,11 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 	if err := a.checkSignCountLocked(ap, count); err != nil {
 		return burn("refused", err)
 	}
-	s.outcome = &proposalOutcome{
+	s.setOutcomeLocked(&proposalOutcome{
 		requestID: p.requestID, status: "denied", kind: p.kind, version: p.version(), denialText: text,
+		detail: "denied by oz", intentID: p.intentID,
 		keyName: ap.Name, canonicalHash: p.canonicalHash(), at: now,
-	}
+	})
 	// ladder: count this signed denial against the rolling window.
 	kept := s.denialTimes[:0]
 	for _, t := range s.denialTimes {
@@ -938,10 +1026,11 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	// the clearest signal the earlier noes are not a pattern to punish.
 	s.denialTimes = nil
 	s.cooldownUntil = time.Time{}
-	s.outcome = &proposalOutcome{
+	s.setOutcomeLocked(&proposalOutcome{
 		requestID: p.requestID, status: "approved", kind: "grant", grantID: validated.ID,
+		detail: "grant issued " + validated.ID, intentID: p.intentID,
 		keyName: ap.Name, canonicalHash: validated.canonicalHash(), at: now,
-	}
+	})
 	return map[string]any{
 		"status": "approved", "kind": "grant", "request_id": p.requestID,
 		"grant_id": validated.ID, "key_name": ap.Name,
@@ -1025,10 +1114,11 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 	cancelled := ""
 	if s.pending != nil {
 		cancelled = s.pending.requestID
-		s.outcome = &proposalOutcome{
+		s.setOutcomeLocked(&proposalOutcome{
 			requestID: cancelled, status: "revoked", kind: s.pending.kind, version: s.pending.version(),
+			detail: "pending proposal cancelled by signed revoke-all", intentID: s.pending.intentID,
 			canonicalHash: s.pending.canonicalHash(), at: now,
-		}
+		})
 		s.pending = nil
 	}
 	a.audit.append(auditEntry{

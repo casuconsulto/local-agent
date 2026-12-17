@@ -165,7 +165,7 @@ func proposalToolDefs() []toolDef {
 				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
 				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
 			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
-		{"exec_propose", "propose an exact exec allowlist for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, and exec, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
+		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, and exec, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
 			schema(map[string]any{
 				"entries":         map[string]any{"type": "array", "description": "1-8 allowlist entries: {program, args, env}", "items": map[string]any{"type": "object"}},
 				"cwd":             prop("string", "existing directory inside an allow root; every job runs there"),
@@ -512,7 +512,8 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 	switch name {
 	case "grant_propose":
 		// a signed revoke-all waiting at the relay lands before a new
-		// proposal is stored (caller-driven cycle, never ambient).
+		// proposal is stored (caller-driven cycle; the ambient intent
+		// cycle is the backstop).
 		a.pollRelayOnce()
 		req, err := parseProposalArgs(args)
 		if err != nil {
@@ -561,6 +562,7 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"live_grants": n, "live_exec_grants": len(execGrants),
 			"running_exec_jobs": runningJobs, "pending_proposal": pending,
 			"approvers": approvers, "relay_configured": a.relay != nil,
+			"relay_intent_poll_seconds": a.cfg.RelayIntentPollSeconds,
 		}, nil)
 	case "system_info":
 		return read(osSystemInfo(), nil)

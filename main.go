@@ -158,6 +158,11 @@ func cmdServe(args []string) error {
 	// phase 2b.2: listeners are up; if this boot is an update target,
 	// the boot-ok marker + audit entry are the helper's health proof.
 	a.noteUpdateBoot()
+	// ambient outbound api-intent pickup (relay.go): exec proposals
+	// originate at the api and the agent pulls them every
+	// relay_intent_poll_seconds while the relay is configured.
+	stopAmbient := a.startRelayAmbient()
+	defer stopAmbient()
 	return runServer(srv, ln)
 }
 

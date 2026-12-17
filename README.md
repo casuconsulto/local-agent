@@ -60,7 +60,9 @@ phone-approved self-update; v0.4.1-phase3-exec fixes the windows
 page-echo path-form refusal that killed the first exec drill —
 field diffs now compare canonical form, exact drill payload
 pinned) adds exec as a
-program-allowlist job model, not a shell: `exec_propose` proposes
+program-allowlist job model, not a shell: exec proposals originate
+as api intents the agent picks up outbound from the relay (below;
+`exec_propose` is the legacy/internal inbound route) and name
 1-8 exact program entries (literal argv or typed enum/int/path
 slots, env names to inherit), one cwd inside the allow roots,
 `max_job_seconds` <= 14400, `max_concurrent` 1-2, for oz's passkey
@@ -83,7 +85,25 @@ revoke-all kills running job, tools vanish), labeled in-file;
 phase2b (50) and phase2b2 (56) proofs still green. one elevated
 install of this version bootstraps 2b.2 self-update and exec
 together; the same-version reinstall drill and a first phone-
-approved exec job on the Lenovo are still owed.
+approved exec job on the Lenovo are still owed. v0.4.2-phase3-exec
+(Dec 17, 2026, agent slice; not installed on the Lenovo) adds
+outbound api intent pickup: while the relay is configured the
+agent ambiently polls `GET /local-agent/relay/v1/intents` every
+`relay_intent_poll_seconds` (default 15s), claims the FIFO head
+only when no proposal is pending, turns it into the pending exec
+proposal through the same gate/caps/canonical/nonce path as
+`exec_propose`, posts claim `{request_id, approval_url,
+proposal_expires_at}`, and posts completion `{status, detail}`
+(approved/denied/expired/refused) when the proposal resolves or
+the intent itself is invalid/expired. a run plan on the intent is
+never auto-run — the signed bytes cover the allowlist and reason
+only, so approval issues the grant and jobs start explicitly via
+`exec_start`. proof level: go gate tests against a fake relay
+(`relay_intents_test.go`: claim/approve/complete, FIFO + invalid
+refusal, pending-leaves-queued, denial cooldown deferral, expiry,
+forged-answer refusal, claim/complete retry, ambient loop); the
+api-side intents routes and a live pickup on the Lenovo are still
+owed.
 
 ## how it fits together
 
@@ -117,7 +137,7 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 | `grant_propose` | propose an exact grant scope for oz's phone approval; exposes/issues nothing |
 | `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant, update, or exec proposal (result carries `kind`) |
 | `update_propose` | propose an exact self-update release for oz's phone approval; exposes/issues/downloads nothing |
-| `exec_propose` | propose an exact exec program allowlist for oz's phone approval; exposes/issues/runs nothing |
+| `exec_propose` | legacy/internal only: propose an exact exec program allowlist inbound for oz's phone approval; the primary route is api intents picked up outbound (below). exposes/issues/runs nothing |
 | `exec_start` / `exec_status` / `exec_output` / `exec_kill` | job tools, only under a live exec grant (status/output/kill also while a job runs past grant expiry) |
 
 `diagnose` is where "run a command" lives in R mode: pre-vetted,
@@ -165,11 +185,37 @@ for oz to sign.
 
 ## phone approval (phase 2b)
 
-tacitus asks oz in chat first, then `grant_propose` stores the exact
-scope as the single pending request (5-minute expiry, 128-bit nonce,
+tacitus asks oz in chat first, then a proposal is stored as the
+single pending request (5-minute expiry, 128-bit nonce,
 rate-limited, denial cooldown ladder 60s/5m/15m-cap after signed
-denials) and posts it to the relay mailbox — re-posting every poll
-cycle, so a relay restart mid-proposal heals instead of stranding it. oz approves, narrows, or denies at
+denials) and posted to the relay mailbox — re-posting every poll
+cycle, so a relay restart mid-proposal heals instead of stranding
+it. routing by kind: grant/update proposals still originate from
+the inbound `grant_propose`/`update_propose` tools; exec proposals
+originate at the api as intents (`{intent_id, kind:"exec",
+request:{entries, cwd, reason, max_job_seconds, max_concurrent,
+ttl_seconds}, created_at, expires_at, status}`) and the agent
+picks them up outbound — ambient `GET
+/local-agent/relay/v1/intents` every `relay_intent_poll_seconds`
+(default 15s) while the relay is configured, FIFO, at most one
+claim per cycle and only when no proposal is pending (while one
+is pending the queue is left untouched). a claimed intent becomes
+the pending proposal through the exact `exec_propose`
+gate/caps/canonical/nonce path, then the agent posts
+`POST /intents/{id}/claim` `{request_id, approval_url,
+proposal_expires_at}`; invalid or already-expired intents complete
+refused/expired with detail instead, and transient gate state
+(denial cooldown, rate limit) leaves the intent queued. the agent
+tracks the intent by request_id and posts
+`POST /intents/{id}/complete` `{status, detail}` on signed
+approval, signed denial, proposal expiry, or refusal (including a
+signed revoke-all cancelling it, completed refused with the
+revoke named). claim/complete retry the identical body until a
+2xx lands. an intent run plan (`run:[{entry,args}]`) is never
+auto-run: it is not in the signed bytes, so approval issues the
+grant and jobs start explicitly via `exec_start`; the completion
+detail says so. inbound `exec_propose` remains only as the
+legacy/internal route. oz approves, narrows, or denies at
 `https://approve.casuconsulto.click` with a passkey; the agent verifies
 the webauthn signature itself (rpId `approve.casuconsulto.click` — the
 narrowest binding, so no sibling subdomain can ever invoke these keys;
@@ -178,11 +224,13 @@ UV required; ES256/EdDSA/RS256) against pinned public keys in
 and only then issues, with `issued_by: oz-phone-passkey`. the nonce
 burns on approve, deny, and garbage alike. signed denial carries oz's
 optional text; signed revoke-all kills live grants and the pending
-request; signed enroll/widen/extend refuse. the relay is untrusted and
-polled outbound only while a proposal is pending or enrollment is open
-(plus one caller-driven cycle on `grant_propose`/`grant_status`, which
-is how a signed revoke lands when nothing is pending). relay down =
-proposals stay local and expire; nothing fails open.
+request; signed enroll/widen/extend refuse. the relay is untrusted
+and polled outbound only: a fast cycle while a proposal is pending
+or enrollment is open, one caller-driven cycle on
+`grant_propose`/`grant_status`, and the ambient intent cycle
+(default 15s) whenever the relay is configured, which also
+collects signed revocations. relay down = proposals stay local
+and expire, intents stay queued at the api; nothing fails open.
 
 enrollment is a local ceremony, never remote:
 
@@ -288,6 +336,7 @@ json, unknown fields refuse. defaults in parentheses:
 | `trash_dir` (`<config dir>/trash`) | where D-verb deletes land by default |
 | `relay_base_url` (`https://mcp.casuconsulto.click`) | phone-approval relay mailbox (casu-mcp relay module) |
 | `relay_key` | mailbox credential generated by `config ensure`; empty = relay disabled |
+| `relay_intent_poll_seconds` (15) | ambient outbound api-intent pickup interval; 1..3600 |
 
 default allow roots at token generation: `Downloads`, `Documents`,
 `Desktop` under the user profile (the explicit short list from spec

@@ -8,20 +8,27 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// relay client (spec section 4, phase 2b slice 1): the untrusted mailbox
-// between the agent and oz's phone. the agent polls OUTBOUND only, and
-// only while a proposal is pending or an enrollment ceremony is open —
-// no ambient polling, no inbound listener, nothing for the relay (or
-// anyone who compromises it) to reach into. a one-shot cycle also runs
-// on grant_propose/grant_status calls, which is how a signed revoke-all
-// is picked up when nothing is pending; between those moments a revoke
-// waits at the relay, which fails closed (grants still expire on their
-// own clocks).
+// relay client (spec section 4, phase 2b slice 1; api intent pickup
+// added Dec 17, 2026): the untrusted mailbox between the agent, oz's
+// phone, and the api. the agent polls OUTBOUND only — no inbound
+// listener, nothing for the relay (or anyone who compromises it) to
+// reach into. two cadences: a fast cycle (2s) while a proposal is
+// pending or an enrollment ceremony is open, and one ambient cycle
+// every relay_intent_poll_seconds (default 15s) whenever the relay
+// is configured, whose job is picking up api exec intents. exec
+// proposals therefore ORIGINATE at the api as intents and the agent
+// pulls them; the inbound exec_propose MCP tool is legacy/internal
+// only. a one-shot cycle also runs on grant_propose/grant_status
+// calls, which is how a signed revoke-all is picked up promptly;
+// the ambient cycle collects revocations too, so a revoke waits at
+// most one intent interval (grants still expire on their own
+// clocks regardless).
 //
 // trust: none. every payload read from the relay goes through the same
 // signature verification as a locally submitted message. the relay key
@@ -35,8 +42,8 @@ import (
 //	auth: Authorization: Bearer <relay_key> on every agent request.
 //	      page-side requests are the relay's own design (rate-limit and
 //	      expire them; the agent verifies signatures regardless).
-//	all bodies json, agent caps responses at 64KiB, 5s timeout, no
-//	redirects followed.
+//	all bodies json, agent caps responses at 64KiB (1MiB for the
+//	intent list), 5s timeout, no redirects followed.
 //
 //	POST   {base}/local-agent/relay/v1/proposals
 //	       body: proposal view (kind grant|update|exec, request_id,
@@ -104,6 +111,42 @@ import (
 //	       reaches the agent; the relay sends web push on proposal.
 //	DELETE {base}/local-agent/relay/v1/push/subscriptions
 //	       revoke every push subscription for this node.
+//	GET    {base}/local-agent/relay/v1/intents
+//	       ambient pickup, every relay_intent_poll_seconds (default
+//	       15s) while the relay is configured. 200 =
+//	       {"intents":[{intent_id, kind:"exec", request:{entries,
+//	       cwd, reason, max_job_seconds, max_concurrent,
+//	       ttl_seconds}, created_at, expires_at, status, run?}]}
+//	       (a bare json array of the same objects is also accepted).
+//	       FIFO by created_at. the agent claims at most one intent
+//	       per cycle and only when no proposal is pending — while a
+//	       proposal is pending the queue is left untouched. 404 =
+//	       no intent route / no queue; treated as empty so an older
+//	       relay does not poison the error state.
+//	POST   {base}/local-agent/relay/v1/intents/{intent_id}/claim
+//	       body: {request_id, approval_url, proposal_expires_at}.
+//	       sent after the intent became the pending exec proposal
+//	       through the exact proposeExec gate/caps/canonical/nonce
+//	       path. relay-side claim must be idempotent for the same
+//	       intent_id + request_id: the agent retries the identical
+//	       body until a 2xx lands, and never creates a second
+//	       proposal for a tracked intent.
+//	POST   {base}/local-agent/relay/v1/intents/{intent_id}/complete
+//	       body: {status, detail} with status approved | denied |
+//	       expired | refused. sent for an invalid/expired intent
+//	       without a proposal (refused/expired + detail), and after
+//	       a claimed proposal resolves: signed approval, signed
+//	       denial, proposal expiry, refusal (garbage/forged answer,
+//	       nonce burned), or signed revoke-all cancelling it
+//	       (refused + detail naming the revoke). idempotent for the
+//	       same intent_id + status; the agent retries until 2xx.
+//	       an intent may carry a run plan (run:[{entry,args}] at
+//	       the top level or inside request): the agent does NOT
+//	       auto-run it. the signed bytes cover the allowlist and
+//	       reason only, not a run plan, so approval issues the
+//	       grant and jobs still start explicitly via exec_start;
+//	       the completion detail says so when a run plan was
+//	       present.
 //
 // if the relay is unreachable or unconfigured (no relay_key), proposals
 // still work locally: status stays pending until expiry, the failure is
@@ -116,28 +159,108 @@ type relayClient struct {
 	base     string
 	key      string
 	http     *http.Client
-	interval time.Duration
+	interval time.Duration // fast cycle while pending/enrolling
+	// intentInterval is the ambient api-intent pickup cadence
+	// (config relay_intent_poll_seconds, default 15s).
+	intentInterval time.Duration
 
-	mu        sync.Mutex
-	running   bool
-	lastCycle time.Time
-	lastErr   string
-	cycleMu   sync.Mutex
+	mu             sync.Mutex
+	running        bool // fast poller
+	ambientRunning bool
+	ambientStop    chan struct{}
+	ambientDone    chan struct{}
+	lastCycle      time.Time
+	lastIntentPoll time.Time
+	lastErr        string
+	cycleMu        sync.Mutex
+
+	// tracked intents by intent_id: claimed proposals awaiting an
+	// outcome, claim/completion posts awaiting a 2xx, and deferred
+	// pickups (for once-per-reason audit). only touched inside
+	// cycle() (cycleMu-serialized) plus tests.
+	intentsMu sync.Mutex
+	intents   map[string]*trackedIntent
 }
 
 func newRelayClient(a *agent) *relayClient {
 	if a.cfg.RelayKey == "" || a.cfg.RelayBaseURL == "" {
 		return nil
 	}
+	intentInterval := time.Duration(a.cfg.RelayIntentPollSeconds) * time.Second
+	if intentInterval <= 0 {
+		intentInterval = 15 * time.Second
+	}
 	return &relayClient{
 		agent: a, base: strings.TrimRight(a.cfg.RelayBaseURL, "/"), key: a.cfg.RelayKey,
-		interval: 2 * time.Second,
+		interval: 2 * time.Second, intentInterval: intentInterval,
+		intents: map[string]*trackedIntent{},
 		http: &http.Client{
 			Timeout: 5 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return errors.New("relay redirect refused")
 			},
 		},
+	}
+}
+
+// startRelayAmbient starts the ambient intent-pickup loop when the
+// relay is configured and returns its stop function. called once
+// from serve; a no-op (with a no-op stop) when unconfigured, so
+// proposals then originate only from the legacy inbound tools and
+// expire locally, fail-closed.
+func (a *agent) startRelayAmbient() func() {
+	if a.relay == nil {
+		return func() {}
+	}
+	return a.relay.startAmbient()
+}
+
+func (r *relayClient) startAmbient() func() {
+	r.mu.Lock()
+	if r.ambientRunning {
+		done := r.ambientDone
+		r.mu.Unlock()
+		return func() { <-done }
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	r.ambientStop, r.ambientDone = stop, done
+	r.ambientRunning = true
+	r.mu.Unlock()
+	go r.ambientLoop(stop, done)
+	return func() {
+		r.mu.Lock()
+		if r.ambientStop == stop {
+			close(stop)
+			r.ambientStop = nil
+		}
+		r.mu.Unlock()
+		<-done
+	}
+}
+
+// ambientLoop is the one ambient poll: an immediate cycle at boot
+// (a queued intent should not wait a full interval after a restart),
+// then one cycle per intentInterval. cycle() itself throttles the
+// intent GET to the same interval, so fast/caller-driven cycles in
+// between only retry claim/completion posts and collect answers.
+func (r *relayClient) ambientLoop(stop, done chan struct{}) {
+	defer func() {
+		r.mu.Lock()
+		r.ambientRunning = false
+		r.mu.Unlock()
+		close(done)
+	}()
+	r.cycle()
+	ticker := time.NewTicker(r.intentInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			r.cycle()
+		}
 	}
 }
 
@@ -197,7 +320,8 @@ func (a *agent) pollRelayOnce() {
 }
 
 // relayNeedsPolling reports whether a proposal is pending or an
-// enrollment ceremony is open. this is the entire polling condition.
+// enrollment ceremony is open. this is the fast poller's condition;
+// the ambient intent loop runs regardless (startAmbient).
 func (a *agent) relayNeedsPolling() bool {
 	s := a.approve
 	s.mu.Lock()
@@ -271,6 +395,10 @@ func (r *relayClient) noteError(err error) {
 }
 
 func (r *relayClient) do(method, path string, body any) (int, []byte, error) {
+	return r.doLimit(method, path, body, 64<<10)
+}
+
+func (r *relayClient) doLimit(method, path string, body any, limit int64) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -292,7 +420,7 @@ func (r *relayClient) do(method, path string, body any) (int, []byte, error) {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}
@@ -390,8 +518,10 @@ func (r *relayClient) cycle() {
 			r.do(http.MethodDelete, path, nil)
 		}
 	}
-	// revocations ride along on any cycle: pending/enrollment polling
-	// and caller-driven propose/status cycles. never ambient.
+	// revocations ride along on any cycle: pending/enrollment polling,
+	// caller-driven propose/status cycles, and the ambient intent
+	// cycle (so a signed revoke lands within one intent interval
+	// even when nothing is pending).
 	{
 		path := relayPathPrefix + "/revocations?node_id=" + url.QueryEscape(a.cfg.NodeName)
 		status, data, err := r.do(http.MethodGet, path, nil)
@@ -423,5 +553,560 @@ func (r *relayClient) cycle() {
 			}
 		}
 	}
+	// api intents last: signed answers and revocations collected
+	// above resolve tracked intents in this same cycle, and a fresh
+	// pickup then sees the true pending slot.
+	r.processIntents(note)
 	r.noteError(firstErr)
+}
+
+// --- api exec intent pickup (outbound) ---
+//
+// exec proposals originate at the api as intents; this agent pulls
+// them. the trust shape is unchanged: an intent is only a request
+// to propose. it becomes the single pending proposal through the
+// exact proposeExec gate/caps/canonical/nonce path, and only oz's
+// passkey signature over that allowlist issues anything. the relay
+// key authenticates pickup/claim/complete; it cannot approve.
+
+// relayIntent is one queued api intent as read from the relay.
+// request stays raw until strict parsing so unknown fields refuse
+// instead of being silently dropped. run is detected, never run:
+// no signed bytes cover a run plan (see contract above).
+type relayIntent struct {
+	IntentID  string          `json:"intent_id"`
+	Kind      string          `json:"kind"`
+	Request   json.RawMessage `json:"request"`
+	Run       json.RawMessage `json:"run,omitempty"`
+	CreatedAt string          `json:"created_at"`
+	ExpiresAt string          `json:"expires_at"`
+	Status    string          `json:"status"`
+
+	createdAt time.Time
+	expiresAt time.Time
+	timesErr  error
+}
+
+// trackedIntent is the agent-side memory of one intent across
+// cycles: the proposal it became (by request_id), claim/completion
+// posts still awaiting a 2xx, and deferred-pickup audit state.
+// memory-only like proposals: a restart loses pending proposals,
+// and a claimed intent the restarted agent no longer knows is
+// completed refused rather than left dangling.
+type trackedIntent struct {
+	intentID          string
+	requestID         string
+	approvalURL       string
+	proposalExpiresAt time.Time
+	claimPending      bool
+	completionPending bool
+	completionStatus  string
+	completionDetail  string
+	runPresent        bool
+	deferredReason    string
+}
+
+func (r *relayClient) trackIntent(intentID string) *trackedIntent {
+	r.intentsMu.Lock()
+	defer r.intentsMu.Unlock()
+	if r.intents == nil {
+		r.intents = map[string]*trackedIntent{}
+	}
+	t := r.intents[intentID]
+	if t == nil {
+		t = &trackedIntent{intentID: intentID}
+		r.intents[intentID] = t
+	}
+	return t
+}
+
+func (r *relayClient) trackedIntent(intentID string) *trackedIntent {
+	r.intentsMu.Lock()
+	defer r.intentsMu.Unlock()
+	return r.intents[intentID]
+}
+
+func (r *relayClient) untrackIntent(intentID string) {
+	r.intentsMu.Lock()
+	defer r.intentsMu.Unlock()
+	delete(r.intents, intentID)
+}
+
+func (r *relayClient) trackedIntents() []*trackedIntent {
+	r.intentsMu.Lock()
+	defer r.intentsMu.Unlock()
+	out := make([]*trackedIntent, 0, len(r.intents))
+	for _, t := range r.intents {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].intentID < out[j].intentID })
+	return out
+}
+
+// attemptIntentClaim posts (or retries) the claim for a tracked
+// intent. identical body every retry; relay-side idempotent.
+func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) bool {
+	path := relayPathPrefix + "/intents/" + url.PathEscape(t.intentID) + "/claim"
+	status, _, err := r.do(http.MethodPost, path, map[string]any{
+		"request_id":          t.requestID,
+		"approval_url":        t.approvalURL,
+		"proposal_expires_at": t.proposalExpiresAt.UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		note(fmt.Errorf("claim intent %s: %w", t.intentID, err))
+		return false
+	}
+	if status/100 != 2 {
+		note(fmt.Errorf("claim intent %s: relay http %d", t.intentID, status))
+		return false
+	}
+	t.claimPending = false
+	r.agent.audit.append(auditEntry{
+		Event: "intent_claimed", Caller: "api-intent", Result: "ok",
+		Reason: "api exec intent claimed as pending proposal " + t.requestID,
+		Args: map[string]any{
+			"intent_id": t.intentID, "request_id": t.requestID,
+			"approval_url":        t.approvalURL,
+			"proposal_expires_at": t.proposalExpiresAt.UTC().Format(time.RFC3339),
+			"run_plan_present":    t.runPresent,
+		},
+	})
+	return true
+}
+
+// attemptIntentComplete posts (or retries) the completion for a
+// tracked intent. on 2xx the tracker and the retained proposal
+// outcome are dropped; until then both survive for the retry.
+func (r *relayClient) attemptIntentComplete(t *trackedIntent, note func(error)) bool {
+	path := relayPathPrefix + "/intents/" + url.PathEscape(t.intentID) + "/complete"
+	detail := t.completionDetail
+	if len(detail) > 1024 {
+		detail = detail[:1024]
+	}
+	status, _, err := r.do(http.MethodPost, path, map[string]any{
+		"status": t.completionStatus,
+		"detail": detail,
+	})
+	if err != nil {
+		note(fmt.Errorf("complete intent %s: %w", t.intentID, err))
+		return false
+	}
+	if status/100 != 2 {
+		note(fmt.Errorf("complete intent %s: relay http %d", t.intentID, status))
+		return false
+	}
+	r.agent.audit.append(auditEntry{
+		Event: "intent_completed", Caller: "api-intent", Result: "ok",
+		Reason: "api exec intent completed " + t.completionStatus + ": " + detail,
+		Args: map[string]any{
+			"intent_id": t.intentID, "request_id": t.requestID,
+			"status": t.completionStatus, "run_plan_present": t.runPresent,
+		},
+	})
+	if t.requestID != "" {
+		r.agent.forgetIntentOutcome(t.requestID)
+	}
+	r.untrackIntent(t.intentID)
+	return true
+}
+
+// completeIntent records a terminal status/detail on the tracker
+// and attempts the completion post now; failure leaves it pending
+// for the next cycle's retry, never re-decided.
+func (r *relayClient) completeIntent(t *trackedIntent, status, detail string, note func(error)) bool {
+	t.completionPending = true
+	t.completionStatus = status
+	t.completionDetail = detail
+	t.claimPending = false
+	return r.attemptIntentComplete(t, note)
+}
+
+// intentCompletionForOutcome maps a resolved proposal outcome to
+// the intent completion status/detail. revoked maps to refused
+// (the completion enum is approved|denied|expired|refused) with
+// the detail naming the revoke.
+func intentCompletionForOutcome(o *proposalOutcome, runPresent bool) (string, string) {
+	switch o.status {
+	case "approved":
+		detail := o.detail
+		if detail == "" {
+			detail = "exec grant issued " + o.grantID
+		}
+		detail += fmt.Sprintf("; request_id=%s; grant_id=%s; canonical_hash=%s",
+			o.requestID, o.grantID, o.canonicalHash)
+		if runPresent {
+			detail += "; run plan present but not auto-run: the signed approval covers the allowlist and reason only, start jobs explicitly via exec_start under the issued grant"
+		}
+		return "approved", detail
+	case "denied":
+		detail := "denied by oz"
+		if o.denialText != "" {
+			detail += ": " + o.denialText
+		}
+		return "denied", detail
+	case "expired":
+		detail := o.detail
+		if detail == "" {
+			detail = "proposal expired unanswered"
+		}
+		return "expired", detail
+	case "revoked":
+		detail := o.detail
+		if detail == "" {
+			detail = "pending proposal cancelled by signed revoke-all"
+		}
+		return "refused", detail
+	case "refused":
+		detail := o.detail
+		if detail == "" {
+			detail = "signed answer refused; nonce burned"
+		}
+		return "refused", detail
+	default:
+		return "refused", fmt.Sprintf("proposal resolved with status %s: %s", o.status, o.detail)
+	}
+}
+
+// retryTrackedIntents drives claim/completion retries and outcome
+// completion for intents already picked up. runs every cycle, so
+// an approval collected by the fast poller completes in that same
+// cycle; the ambient cycle is the backstop.
+func (r *relayClient) retryTrackedIntents(note func(error)) {
+	for _, t := range r.trackedIntents() {
+		if t.completionPending {
+			r.attemptIntentComplete(t, note)
+			continue
+		}
+		if t.claimPending {
+			// a failed claim retries next cycle; a landed claim
+			// falls through so an already-resolved proposal (oz
+			// answered faster than the claim acked) completes now.
+			if !r.attemptIntentClaim(t, note) {
+				continue
+			}
+		}
+		if t.requestID == "" {
+			continue // deferred pickup only; the queue scan re-attempts
+		}
+		if o := r.agent.intentProposalOutcome(t.requestID); o != nil {
+			status, detail := intentCompletionForOutcome(o, t.runPresent)
+			r.completeIntent(t, status, detail, note)
+			continue
+		}
+		// no outcome and the proposal window has passed: the
+		// outcome should have been retained, so this is only a
+		// backstop against a pruned/lost record. complete expired
+		// rather than dangling claimed forever.
+		if !t.proposalExpiresAt.IsZero() && !r.agent.approve.now().Before(t.proposalExpiresAt) &&
+			r.agent.proposalStatus(t.requestID)["status"] != "pending" {
+			r.completeIntent(t, "expired", "proposal expired unanswered", note)
+		}
+	}
+}
+
+// parseRelayIntents accepts {"intents":[...]} (the contract shape)
+// or a bare array. timestamps are parsed here; a bad timestamp is
+// carried on the intent and refused in FIFO place, not silently
+// reordered around.
+func parseRelayIntents(data []byte) ([]relayIntent, error) {
+	trimmed := bytes.TrimSpace(data)
+	var intents []relayIntent
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &intents); err != nil {
+			return nil, err
+		}
+	} else {
+		var envelope struct {
+			Intents []relayIntent `json:"intents"`
+			Items   []relayIntent `json:"items"`
+		}
+		if err := json.Unmarshal(trimmed, &envelope); err != nil {
+			return nil, err
+		}
+		intents = envelope.Intents
+		if intents == nil {
+			intents = envelope.Items
+		}
+		if intents == nil {
+			return nil, errors.New("intents payload has no intents array")
+		}
+	}
+	if len(intents) > 1024 {
+		intents = intents[:1024]
+	}
+	allCreated := true
+	for i := range intents {
+		created, err := time.Parse(time.RFC3339Nano, intents[i].CreatedAt)
+		if err != nil {
+			allCreated = false
+			intents[i].timesErr = fmt.Errorf("intent created_at %q does not parse", intents[i].CreatedAt)
+		} else {
+			intents[i].createdAt = created
+		}
+		expires, err := time.Parse(time.RFC3339Nano, intents[i].ExpiresAt)
+		if err != nil {
+			if intents[i].timesErr == nil {
+				intents[i].timesErr = fmt.Errorf("intent expires_at %q does not parse", intents[i].ExpiresAt)
+			}
+		} else {
+			intents[i].expiresAt = expires
+		}
+	}
+	// FIFO by created_at when every timestamp parses; otherwise the
+	// relay's order stands and the malformed intent refuses in place.
+	if allCreated {
+		sort.SliceStable(intents, func(i, j int) bool {
+			return intents[i].createdAt.Before(intents[j].createdAt)
+		})
+	}
+	return intents, nil
+}
+
+func rawRunPresent(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "[]" && s != "{}"
+}
+
+// parseIntentRequest strictly parses the intent's exec request
+// (unknown fields refuse, same decoder as exec_propose). a run
+// plan inside request is detected and stripped before parsing —
+// detected for the completion detail, never executed.
+func parseIntentRequest(raw json.RawMessage) (execRequest, bool, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return execRequest{}, false, errors.New("intent request is missing")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return execRequest{}, false, fmt.Errorf("intent request is not an object: %w", err)
+	}
+	runPresent := rawRunPresent(fields["run"])
+	delete(fields, "run")
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return execRequest{}, runPresent, err
+	}
+	req, err := parseExecRequestJSON(data)
+	if err != nil {
+		return execRequest{}, runPresent, fmt.Errorf("intent request invalid: %w", err)
+	}
+	return req, runPresent, nil
+}
+
+func validIntentID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	return !strings.ContainsAny(id, "\x00\r\n")
+}
+
+// processIntents is the pickup half of a relay cycle: retry
+// tracked claim/completions, then (at most once per intent
+// interval) read the queue and claim the FIFO head if the pending
+// slot is free. while a proposal is pending the queue is left
+// untouched — no validation, no refusals, no reordering.
+func (r *relayClient) processIntents(note func(error)) {
+	r.retryTrackedIntents(note)
+
+	r.mu.Lock()
+	due := r.lastIntentPoll.IsZero() || time.Since(r.lastIntentPoll) >= r.intentInterval
+	if due {
+		r.lastIntentPoll = time.Now()
+	}
+	r.mu.Unlock()
+	if !due {
+		return
+	}
+	status, data, err := r.doLimit(http.MethodGet, relayPathPrefix+"/intents", nil, 1<<20)
+	switch {
+	case err != nil:
+		note(fmt.Errorf("get intents: %w", err))
+		return
+	case status == http.StatusNotFound:
+		return // no intent route on this relay yet; empty queue
+	case status/100 != 2:
+		note(fmt.Errorf("get intents: relay http %d", status))
+		return
+	}
+	intents, err := parseRelayIntents(data)
+	if err != nil {
+		note(fmt.Errorf("intents payload does not parse: %w", err))
+		return
+	}
+
+	seen := map[string]bool{}
+	scannedAll := true
+	terminal := 0 // bounded terminal completions per cycle
+	for _, intent := range intents {
+		if terminal >= 16 {
+			scannedAll = false
+			break
+		}
+		if !validIntentID(intent.IntentID) {
+			// no id, no claim/complete address: skip it rather
+			// than wedge the whole queue behind a malformed entry.
+			note(errors.New("get intents: intent with missing/oversized intent_id skipped"))
+			continue
+		}
+		seen[intent.IntentID] = true
+		tracked := r.trackedIntent(intent.IntentID)
+		if tracked != nil && (tracked.requestID != "" || tracked.completionPending) {
+			continue // already picked up; retries ran above
+		}
+		switch strings.ToLower(strings.TrimSpace(intent.Status)) {
+		case "approved", "denied", "expired", "refused", "completed", "cancelled", "canceled":
+			if tracked != nil {
+				r.untrackIntent(intent.IntentID) // deferred record, now moot
+			}
+			continue
+		case "claimed":
+			// claimed but unknown here: this process holds no
+			// pending proposal for it (restart lost it, proposals
+			// are memory-only). complete refused so the api does
+			// not dangle; a fresh intent can re-propose.
+			t := r.trackIntent(intent.IntentID)
+			t.runPresent = rawRunPresent(intent.Run)
+			detail := "agent has no pending proposal for this claimed intent (restart or lost state); refusing so it does not dangle"
+			r.agent.audit.append(auditEntry{
+				Event: "intent_refused", Caller: "api-intent", Result: "refused",
+				Reason: detail, Args: map[string]any{"intent_id": intent.IntentID},
+			})
+			r.completeIntent(t, "refused", detail, note)
+			terminal++
+			continue
+		case "", "queued", "pending", "ready":
+			// eligible; handled below
+		default:
+			// unknown status: leave it and everything behind it
+			// queued (FIFO), audit once per status value.
+			t := r.trackIntent(intent.IntentID)
+			reason := fmt.Sprintf("intent status %q unknown; left queued", intent.Status)
+			if t.deferredReason != reason {
+				t.deferredReason = reason
+				r.agent.audit.append(auditEntry{
+					Event: "intent_pickup_deferred", Caller: "api-intent", Result: "ok",
+					Reason: reason, Args: map[string]any{"intent_id": intent.IntentID},
+				})
+			}
+			scannedAll = false
+			goto prune
+		}
+
+		// eligible head: a pending proposal (any kind, any origin)
+		// leaves the whole queue untouched.
+		if r.agent.hasPendingProposal() {
+			scannedAll = false
+			goto prune
+		}
+		if strings.TrimSpace(intent.Kind) != "exec" {
+			t := r.trackIntent(intent.IntentID)
+			detail := fmt.Sprintf("unsupported intent kind %q; only exec intents are picked up", intent.Kind)
+			r.agent.audit.append(auditEntry{
+				Event: "intent_refused", Caller: "api-intent", Result: "refused",
+				Reason: detail, Args: map[string]any{"intent_id": intent.IntentID, "kind": intent.Kind},
+			})
+			r.completeIntent(t, "refused", detail, note)
+			terminal++
+			continue
+		}
+		if intent.timesErr != nil {
+			t := r.trackIntent(intent.IntentID)
+			r.agent.audit.append(auditEntry{
+				Event: "intent_refused", Caller: "api-intent", Result: "refused",
+				Reason: intent.timesErr.Error(), Args: map[string]any{"intent_id": intent.IntentID},
+			})
+			r.completeIntent(t, "refused", intent.timesErr.Error(), note)
+			terminal++
+			continue
+		}
+		if !r.agent.approve.now().Before(intent.expiresAt) {
+			t := r.trackIntent(intent.IntentID)
+			t.runPresent = rawRunPresent(intent.Run)
+			detail := "intent expired before pickup at " + intent.expiresAt.UTC().Format(time.RFC3339)
+			r.agent.audit.append(auditEntry{
+				Event: "intent_expired", Caller: "api-intent", Result: "ok",
+				Reason: detail, Args: map[string]any{"intent_id": intent.IntentID},
+			})
+			r.completeIntent(t, "expired", detail, note)
+			terminal++
+			continue
+		}
+		req, runInRequest, err := parseIntentRequest(intent.Request)
+		runPresent := runInRequest || rawRunPresent(intent.Run)
+		if err != nil {
+			t := r.trackIntent(intent.IntentID)
+			t.runPresent = runPresent
+			r.agent.audit.append(auditEntry{
+				Event: "intent_refused", Caller: "api-intent", Result: "refused",
+				Reason: err.Error(), Args: map[string]any{"intent_id": intent.IntentID},
+			})
+			r.completeIntent(t, "refused", err.Error(), note)
+			terminal++
+			continue
+		}
+		view, err := r.agent.proposeExecOrigin(req, intent.IntentID)
+		if err != nil {
+			var attempt *proposalAttemptError
+			if errors.As(err, &attempt) && attempt.transient {
+				// pending slot raced, cooldown, rate limit,
+				// approvers/audit trouble: leave queued, audit
+				// once per reason, stop at the FIFO head.
+				t := r.trackIntent(intent.IntentID)
+				t.runPresent = runPresent
+				if t.deferredReason != err.Error() {
+					t.deferredReason = err.Error()
+					r.agent.audit.append(auditEntry{
+						Event: "intent_pickup_deferred", Caller: "api-intent", Result: "ok",
+						Reason: "intent left queued: " + err.Error(),
+						Args:   map[string]any{"intent_id": intent.IntentID},
+					})
+				}
+				scannedAll = false
+				goto prune
+			}
+			// hard caps / validation: permanently refused.
+			t := r.trackIntent(intent.IntentID)
+			t.runPresent = runPresent
+			r.completeIntent(t, "refused", err.Error(), note)
+			terminal++
+			continue
+		}
+		// claimed locally: track by request_id before any post, so
+		// a failed claim/completion retries against this exact
+		// proposal and never creates a second one.
+		t := r.trackIntent(intent.IntentID)
+		t.requestID, _ = view["request_id"].(string)
+		t.approvalURL, _ = view["approval_url"].(string)
+		if expires, ok := view["expires_at"].(string); ok {
+			t.proposalExpiresAt, _ = time.Parse(time.RFC3339, expires)
+		}
+		t.runPresent = runPresent
+		t.deferredReason = ""
+		t.claimPending = true
+		// post the proposal payload now so the approval_url the
+		// claim announces already resolves at the relay; the fast
+		// poller re-posts every cycle if this one fails.
+		if work := r.agent.snapshotRelayWork(); work.proposalPayload != nil && work.proposalID == t.requestID {
+			status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", work.proposalPayload)
+			if err != nil {
+				note(fmt.Errorf("post proposal: %w", err))
+			} else if status/100 != 2 {
+				note(fmt.Errorf("post proposal: relay http %d", status))
+			}
+		}
+		r.attemptIntentClaim(t, note)
+		// one claim per cycle: the pending slot is now occupied.
+		scannedAll = false
+		goto prune
+	}
+prune:
+	if scannedAll {
+		// deferred-only trackers for intents the relay no longer
+		// lists are moot; claimed/completion trackers are kept
+		// until their posts ack, listed or not.
+		for _, t := range r.trackedIntents() {
+			if t.requestID == "" && !t.completionPending && !seen[t.intentID] {
+				r.untrackIntent(t.intentID)
+			}
+		}
+	}
 }

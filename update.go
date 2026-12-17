@@ -480,11 +480,11 @@ func (a *agent) applySignedUpdateLocked(msg signedMessage, p *pendingProposal, a
 	// a signed yes resets the denial ladder, same as a grant approval.
 	s.denialTimes = nil
 	s.cooldownUntil = time.Time{}
-	s.outcome = &proposalOutcome{
+	s.setOutcomeLocked(&proposalOutcome{
 		requestID: p.requestID, status: "approved", kind: "update",
-		version: signed.Version, detail: "applying",
+		version: signed.Version, detail: "applying", intentID: p.intentID,
 		keyName: ap.Name, canonicalHash: signed.canonicalHash(), at: now,
-	}
+	})
 	upd := *signed
 	a.launchUpdateApply(&upd)
 	return map[string]any{

@@ -238,7 +238,7 @@ func (a *agent) callExecTool(name string, args map[string]any) (any, *callMeta, 
 	switch name {
 	case "exec_start":
 		if !start {
-			return nil, meta, errors.New("tool \"exec_start\" is not exposed: no live exec grant (exec grants are issued by oz locally or by passkey signature over an exact allowlist proposed with exec_propose)")
+			return nil, meta, errors.New("tool \"exec_start\" is not exposed: no live exec grant (exec grants are issued by oz locally or by passkey signature over an exact allowlist proposed as an api intent picked up outbound (legacy/internal: exec_propose))")
 		}
 		return a.execStart(args)
 	case "exec_status", "exec_output", "exec_kill":

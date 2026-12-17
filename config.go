@@ -51,6 +51,12 @@ type config struct {
 	// (installer upgrade path) when missing.
 	RelayBaseURL string `json:"relay_base_url,omitempty"`
 	RelayKey     string `json:"relay_key,omitempty"`
+	// RelayIntentPollSeconds is the ambient outbound pickup interval
+	// for api exec intents (relay.go). 0 = default 15s. this is the
+	// one ambient poll: it exists so proposals originate at the api
+	// and the agent pulls them, instead of an inbound MCP caller
+	// pushing exec_propose at the laptop.
+	RelayIntentPollSeconds int64 `json:"relay_intent_poll_seconds,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
@@ -96,8 +102,12 @@ func (c *config) applyDefaults() {
 	}
 	if c.RelayBaseURL == "" {
 		// placeholder finalized by slice 2 (relay server); the agent
-		// only ever posts proposals and polls for signed answers here.
+		// posts proposals, polls for signed answers, and ambiently
+		// picks up api exec intents here (outbound only).
 		c.RelayBaseURL = "https://mcp.casuconsulto.click"
+	}
+	if c.RelayIntentPollSeconds == 0 {
+		c.RelayIntentPollSeconds = 15
 	}
 	if c.NodeName == "" {
 		if h, err := os.Hostname(); err == nil {
@@ -143,6 +153,9 @@ func (c *config) validate() error {
 	}
 	if err := validateRelayBaseURL(c.RelayBaseURL); err != nil {
 		return err
+	}
+	if c.RelayIntentPollSeconds < 1 || c.RelayIntentPollSeconds > 3600 {
+		return errors.New("relay_intent_poll_seconds out of range (1..3600)")
 	}
 	for _, r := range c.AllowRoots {
 		if !filepath.IsAbs(expandPath(r)) {

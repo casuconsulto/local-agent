@@ -231,7 +231,7 @@ type execGrant struct {
 	Reason        string      `json:"reason"`
 }
 
-// execRequest is what exec_propose and the local cli accept; the
+// execRequest is what api intents, exec_propose, and the local cli accept; the
 // agent fills id, times, node, and issuer.
 type execRequest struct {
 	Entries       []execEntry `json:"entries"`
@@ -391,7 +391,7 @@ func validateExecProgram(p string) (string, error) {
 }
 
 // validateAndBuildExec checks an exec request against the hard caps
-// and returns the grant to store/sign. shared by exec_propose, local
+// and returns the grant to store/sign. shared by api intents, exec_propose, local
 // cli issuance, and signed-object revalidation: the caps bind the
 // signature exactly as they bind the proposal.
 func (c *grantCaps) validateAndBuildExec(req execRequest, issuedBy, nodeID string, now time.Time) (*execGrant, error) {
@@ -700,61 +700,107 @@ func (a *agent) issueExecGrant(g *execGrant, caller string, extra map[string]any
 	return nil
 }
 
-// proposeExec is the exec_propose tool: validate caps, store as the
-// single pending request, audit, announce via relay. exposes and
-// issues nothing; only oz's signature over this exact allowlist can
-// turn it into a live exec grant. ask oz in chat first.
+// proposalAttemptError classifies a failed proposal attempt for
+// intent pickup: transient failures (pending slot occupied, denial
+// cooldown, rate limit, approvers store unreadable, audit
+// unwritable) leave the api intent queued for a later poll;
+// permanent failures (hard caps / validation) complete it refused.
+// inbound callers just see the error text either way.
+type proposalAttemptError struct {
+	err       error
+	transient bool
+}
+
+func (e *proposalAttemptError) Error() string { return e.err.Error() }
+func (e *proposalAttemptError) Unwrap() error { return e.err }
+
+// proposeExec is the inbound exec_propose tool (legacy/internal
+// route; the primary route is api intents picked up outbound,
+// relay.go): validate caps, store as the single pending request,
+// audit, announce via relay. exposes and issues nothing; only oz's
+// signature over this exact allowlist can turn it into a live exec
+// grant. ask oz in chat first.
 func (a *agent) proposeExec(req execRequest) (map[string]any, error) {
+	return a.proposeExecOrigin(req, "")
+}
+
+// proposeExecOrigin is the one exec proposal path, shared by the
+// inbound tool (intentID "") and outbound api-intent pickup
+// (intentID set): same gate, same caps validation, same canonical
+// bytes, same nonce discipline. origin changes only audit
+// attribution and outcome routing, never authority.
+func (a *agent) proposeExecOrigin(req execRequest, intentID string) (map[string]any, error) {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	refuse := func(err error) (map[string]any, error) {
-		a.audit.append(auditEntry{
-			Event: "proposal_refused", Caller: a.cfg.TokenID, Result: "refused",
-			Reason: err.Error(),
-			Args:   map[string]any{"kind": "exec", "cwd": req.Cwd, "entries": len(req.Entries)},
-		})
-		return nil, err
+	caller := a.cfg.TokenID
+	source := "inbound"
+	if intentID != "" {
+		caller = "api-intent"
+		source = "api-intent"
+	}
+	refuse := func(err error, transient bool) (map[string]any, error) {
+		// transient intent deferrals are audited once by the relay
+		// pickup loop, not once per poll here.
+		if !(intentID != "" && transient) {
+			args := map[string]any{
+				"kind": "exec", "cwd": req.Cwd, "entries": len(req.Entries), "source": source,
+			}
+			if intentID != "" {
+				args["intent_id"] = intentID
+			}
+			a.audit.append(auditEntry{
+				Event: "proposal_refused", Caller: caller, Result: "refused",
+				Reason: err.Error(), Args: args,
+			})
+		}
+		return nil, &proposalAttemptError{err: err, transient: transient}
 	}
 	if err := a.proposeGateLocked(now); err != nil {
-		return refuse(err)
+		return refuse(err, true)
 	}
 	g, err := a.caps.validateAndBuildExec(req, "oz-phone-passkey", a.cfg.NodeName, now)
 	if err != nil {
-		return refuse(fmt.Errorf("exec proposal refused by hard caps: %w", err))
+		return refuse(fmt.Errorf("exec proposal refused by hard caps: %w", err), false)
 	}
 	nonce, err := randomBytes(16)
 	if err != nil {
-		return refuse(err)
+		return refuse(err, true)
 	}
 	requestID, err := newRequestID(now)
 	if err != nil {
-		return refuse(err)
+		return refuse(err, true)
 	}
 	p := &pendingProposal{
 		requestID: requestID, kind: "exec", exec: g, nonce: nonce,
-		expiresAt: now.Add(proposalExpiry),
+		expiresAt: now.Add(proposalExpiry), intentID: intentID,
 	}
 	progs := make([]string, len(g.Entries))
 	for i, e := range g.Entries {
 		progs[i] = e.Program
 	}
+	args := map[string]any{
+		"kind": "exec", "request_id": requestID, "source": source,
+		"canonical_hash":      g.canonicalHash(),
+		"programs":            strings.Join(progs, ","),
+		"cwd":                 g.Cwd,
+		"max_job_seconds":     g.MaxJobSeconds,
+		"max_concurrent":      g.MaxConcurrent,
+		"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
+		"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+	}
+	if intentID != "" {
+		args["intent_id"] = intentID
+	}
 	if err := a.audit.append(auditEntry{
-		Event: "proposal_created", Caller: a.cfg.TokenID, Result: "ok",
-		Reason: g.summary(),
-		Args: map[string]any{
-			"kind": "exec", "request_id": requestID,
-			"canonical_hash":      g.canonicalHash(),
-			"programs":            strings.Join(progs, ","),
-			"cwd":                 g.Cwd,
-			"max_job_seconds":     g.MaxJobSeconds,
-			"max_concurrent":      g.MaxConcurrent,
-			"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
-			"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
-		},
+		Event: "proposal_created", Caller: caller, Result: "ok",
+		Reason: g.summary(), Args: args,
 	}); err != nil {
-		return nil, errors.New("audit log unwritable; exec proposal refused (fail closed)")
+		return nil, &proposalAttemptError{
+			err:       errors.New("audit log unwritable; exec proposal refused (fail closed)"),
+			transient: true,
+		}
 	}
 	s.pending = p
 	s.proposeTimes = append(s.proposeTimes, now)
@@ -773,7 +819,7 @@ func (a *agent) proposeExec(req execRequest) (map[string]any, error) {
 func (a *agent) execProposalViewLocked(p *pendingProposal) map[string]any {
 	g := p.exec
 	canonical := g.canonicalBytes()
-	return map[string]any{
+	view := map[string]any{
 		"status":             "pending",
 		"kind":               "exec",
 		"request_id":         p.requestID,
@@ -797,6 +843,11 @@ func (a *agent) execProposalViewLocked(p *pendingProposal) map[string]any {
 		"reason":           g.Reason,
 		"grant_expires_at": g.ExpiresAt.UTC().Format(time.RFC3339),
 	}
+	if p.intentID != "" {
+		view["intent_id"] = p.intentID
+		view["source"] = "api-intent"
+	}
+	return view
 }
 
 // execFieldDiffs names every field where the signed object differs
@@ -895,10 +946,12 @@ func (a *agent) applySignedExecLocked(msg signedMessage, p *pendingProposal, ap 
 	}
 	s.denialTimes = nil
 	s.cooldownUntil = time.Time{}
-	s.outcome = &proposalOutcome{
+	s.setOutcomeLocked(&proposalOutcome{
 		requestID: p.requestID, status: "approved", kind: "exec", grantID: validated.ID,
-		keyName: ap.Name, canonicalHash: validated.canonicalHash(), at: now,
-	}
+		detail:   "exec grant issued " + validated.ID + "; no job auto-started",
+		intentID: p.intentID,
+		keyName:  ap.Name, canonicalHash: validated.canonicalHash(), at: now,
+	})
 	return map[string]any{
 		"status": "approved", "kind": "exec", "request_id": p.requestID,
 		"grant_id": validated.ID, "key_name": ap.Name,
