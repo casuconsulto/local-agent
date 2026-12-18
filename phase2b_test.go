@@ -151,7 +151,7 @@ func TestProposalLifecycle(t *testing.T) {
 	}
 	// expiry: 5 minutes unanswered is a denial by silence
 	base := time.Now()
-	rig.agent.approve.now = func() time.Time { return base.Add(6 * time.Minute) }
+	rig.agent.approve.now = func() time.Time { return base.Add(proposalExpiry + time.Minute) }
 	if st := rig.agent.proposalStatus(requestID); st["status"] != "expired" {
 		t.Fatalf("status after expiry = %v", st)
 	}
@@ -411,7 +411,7 @@ func TestUnenrolledRevokedWrongOriginMissingUV(t *testing.T) {
 	signed := cloneGrant(rig.agent.approve.pending.grant)
 	msg := approvalMessage(t, rig, auth, signed)
 	base := time.Now()
-	rig.agent.approve.now = func() time.Time { return base.Add(6 * time.Minute) }
+	rig.agent.approve.now = func() time.Time { return base.Add(proposalExpiry + time.Minute) }
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
 		t.Fatal("approval of expired proposal accepted")
 	}

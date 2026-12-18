@@ -13,6 +13,18 @@ import (
 // ladder, relay re-post healing, enroll confirm re-prompt, push notify
 // codes. qr encoder tests live in qr_test.go.
 
+// proposal lifetime is 15 minutes (oz dec 18, was 5: missed ssh
+// proposals). enrollment/revoke freshness stay 5.
+func TestProposalExpiry15Minutes(t *testing.T) {
+	if proposalExpiry != 15*time.Minute {
+		t.Fatalf("proposalExpiry = %s, want 15m", proposalExpiry)
+	}
+	if enrollmentExpiry != 5*time.Minute || revokeFreshness != 5*time.Minute {
+		t.Fatalf("enrollment/revoke freshness moved: %s/%s",
+			enrollmentExpiry, revokeFreshness)
+	}
+}
+
 func TestDenialCooldownLadder(t *testing.T) {
 	for n, want := range map[int]time.Duration{
 		1: 60 * time.Second, 2: 5 * time.Minute, 3: 15 * time.Minute,

@@ -63,7 +63,7 @@ the signature cannot override (section 4, "signed self-update").
 `update_propose` joins the always-exposed tools (R is now 12);
 `grant_status` reports both kinds by request id. one pending
 request across grant and update, shared denial cooldown ladder and
-rate limits, 5-minute expiry. apply is download-verify-stage-swap
+rate limits, 15-minute expiry. apply is download-verify-stage-swap
 with a detached helper supervising the restart and rolling back to
 the previous binary if the new one does not prove health inside
 the window. agent release v0.3.3-phase2b2. bootstrap: oz installs
@@ -623,7 +623,7 @@ flow:
    below; inbound `exec_propose` is legacy/internal only). the
    agent canonicalizes and validates
    it against hard caps, stores it as the single pending request
-   with a fresh 128-bit nonce and a 5-minute expiry, audits it,
+   with a fresh 128-bit nonce and a 15-minute expiry, audits it,
    and returns a request id. no tools appear. the proposal tool
    is rate-limited, refuses while another request is pending, and
    imposes a cooldown after a denial, so approval fatigue cannot
@@ -902,7 +902,7 @@ not deviate): compact json, keys sorted, no html escaping, every
 field explicit — `action` ("update"), `changelog` (string, at most
 500 chars), `current_version` (the running version the proposal
 was made against), `exe_sha256` and `zip_sha256` (lowercase hex),
-`expires_at` and `issued_at` (utc rfc3339; expiry is the 5-minute
+`expires_at` and `issued_at` (utc rfc3339; expiry is the 15-minute
 proposal expiry), `id` (the request id), `issued_by`
 ("oz-phone-passkey"), `node_id`, `rollback` (bool), `url`,
 `version`. challenge is the grant construction unchanged:
@@ -926,7 +926,7 @@ hard caps, enforced at propose time and again on the signed object
 - both hashes are exactly 64 lowercase hex chars. changelog is
   non-empty, at most 500 chars, no U+2028/U+2029 (canonical
   encoding parity, same as grant reasons).
-- one pending request across kinds, 5-minute expiry, 128-bit
+- one pending request across kinds, 15-minute expiry, 128-bit
   single-use nonce burned on any answer addressed to the request,
   shared proposal rate limits (5/hour, 20s gap) and the shared
   denial cooldown ladder. an update denial cools down grant
@@ -1061,7 +1061,7 @@ bounds the blast radius of a coerced or fat-fingered approval to
 - the relay and notification path can censor or delay. denial by
   silence is the failure mode, which fails closed.
 - availability: closed laptop, asleep laptop, dead network. the
-  proposal expires in 5 minutes and tacitus asks again later, in
+  proposal expires in 15 minutes and tacitus asks again later, in
   chat, like a person.
 
 ## 5. tools
@@ -1096,7 +1096,7 @@ bounds the blast radius of a coerced or fat-fingered approval to
   optional rollback flag) for oz to approve or deny by passkey
   signature. always exposed, exposes and issues nothing; one pending
   request across grant and update, shared cooldown/rate limits,
-  5-minute expiry. ask oz in chat first (section 4).
+  15-minute expiry. ask oz in chat first (section 4).
 - `diagnose` — fixed-argv read-only diagnostics by name from a
   built-in catalog (e.g. `disk_suspects`: the known cache/model/temp
   locations and their sizes; `recent_large_files`; `listening_ports`).
@@ -1300,7 +1300,7 @@ caps the signature cannot override: ttl default 60m, hard max
 live refuses; revoke or wait); cwd caps as exec; public key must
 parse as exactly one ed25519 key; user must equal config; reason
 non-empty, bounded. one pending proposal across all kinds,
-5-minute proposal expiry, denial cooldown ladder — unchanged.
+15-minute proposal expiry, denial cooldown ladder — unchanged.
 
 audit: proposal, issuance (grant id, fingerprint, ttl, cwd,
 purpose), key authorized/removed, revoke, expiry, session
@@ -1626,7 +1626,7 @@ be written, mutations refuse (principle 6).
   grant from the phone while away from the laptop and the tools
   appear; a replayed assertion refuses; a scope-edited assertion
   refuses; an assertion from an unenrolled key refuses; denial
-  and 5-minute timeout both leave R untouched; someone at the
+  and 15-minute timeout both leave R untouched; someone at the
   laptop with no phone key cannot approve; audit shows proposal,
   signature hash, key name, and outcome for every attempt.
 - **phase 2b.1 — live-drill fixes.** agent slice built Dec 16, 2026
@@ -1838,7 +1838,8 @@ the gate is the product; tests target it first.
   proposal, doorbell only), subscribe authorized by the local cli
   code (section 4, phase 2b.1). chat ask still happens first.
 - proposal expiry and denial cooldown: expiry resolved in slice 1
-  at 5 minutes; the flat 15-minute denial cooldown was replaced in
+  at 5 minutes, raised to 15 minutes dec 18, 2026 (oz missed two
+  ssh proposals inside 5); the flat 15-minute denial cooldown was replaced in
   phase 2b.1 by the 60s/5m/15m-cap ladder (section 4), plus proposal
   rate limits (5/hour, 20s minimum gap).
 - backup key: enroll a second key at the ceremony (another

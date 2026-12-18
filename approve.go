@@ -24,7 +24,8 @@ import (
 // mailbox (relay.go): it can drop or delay, never forge.
 //
 // invariants enforced here, not by the page or the relay:
-//   - one pending request, 5-minute expiry, 128-bit single-use nonce.
+//   - one pending request, 15-minute expiry (oz dec 18, was 5:
+//     missed proposals), 128-bit single-use nonce.
 //     the nonce burns on approve, deny, and garbage alike (a message
 //     addressed to the pending request consumes it whatever it contains),
 //     so a replayed or scope-edited assertion is worthless.
@@ -56,7 +57,7 @@ import (
 // live in testdata/canonical-fixtures.json for the slice 2 approval page.
 
 const (
-	proposalExpiry     = 5 * time.Minute
+	proposalExpiry     = 15 * time.Minute // oz dec 18, was 5
 	enrollmentExpiry   = 5 * time.Minute
 	revokeFreshness    = 5 * time.Minute
 	proposalRateMax    = 5 // stored proposals per hour

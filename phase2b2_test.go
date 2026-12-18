@@ -233,7 +233,7 @@ func TestUpdateProposalLifecycle(t *testing.T) {
 	}
 	// expiry is a denial by silence, kind preserved.
 	base := time.Now()
-	rig.agent.approve.now = func() time.Time { return base.Add(6 * time.Minute) }
+	rig.agent.approve.now = func() time.Time { return base.Add(proposalExpiry + time.Minute) }
 	if st := rig.agent.proposalStatus(requestID); st["status"] != "expired" || st["kind"] != "update" {
 		t.Fatalf("status after expiry: %v", st)
 	}

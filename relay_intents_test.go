@@ -450,7 +450,9 @@ func TestRelayIntentPendingInboundLeavesQueued(t *testing.T) {
 	cur := time.Now().Truncate(time.Second)
 	rig.agent.approve.now = func() time.Time { return cur }
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "inbound first"})
-	fake.addIntent(intentPayload("intent-waiting", probeRequest(rig, script), cur, cur.Add(15*time.Minute)))
+	// intent pickup window must outlive the 15-minute proposal
+	// expiry the clock jumps past below (default intent ttl is 60m)
+	fake.addIntent(intentPayload("intent-waiting", probeRequest(rig, script), cur, cur.Add(60*time.Minute)))
 	gets := fake.gets()
 	driveIntentCycles(t, rig, "cycles while inbound pending", func() bool { return fake.gets() >= gets+2 })
 	if len(fake.claimAttempts("intent-waiting")) != 0 {

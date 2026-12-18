@@ -21,7 +21,7 @@ import (
 // verifies, stages, and swaps (update_apply.go).
 //
 // an update proposal shares the single pending slot with grant
-// proposals: one pending request across kinds, same 5-minute expiry,
+// proposals: one pending request across kinds, same 15-minute expiry,
 // same nonce burn, same denial cooldown ladder and rate limits. a
 // signed update can never issue a grant and a signed grant approval
 // can never start an update; denial is the only answer kind that

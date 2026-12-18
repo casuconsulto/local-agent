@@ -211,7 +211,7 @@ for oz to sign.
 ## phone approval (phase 2b)
 
 tacitus asks oz in chat first, then a proposal is stored as the
-single pending request (5-minute expiry, 128-bit nonce,
+single pending request (15-minute expiry (oz dec 18, was 5), 128-bit nonce,
 rate-limited, denial cooldown ladder 60s/5m/15m-cap after signed
 denials) and posted to the relay mailbox — re-posting every poll
 cycle, so a relay restart mid-proposal heals instead of stranding
