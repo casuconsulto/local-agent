@@ -32,8 +32,9 @@ re-prompt, terminal qr, and web-push doorbell (`approve
 notify-code`); relay push + page pwa shipped with it. screenshot
 does not exist in this build. in R mode `tools/list` returns
 the 9 read tools plus `grant_propose`/`grant_status`/`update_propose`/
-`exec_propose` (13; a proposal exposes and issues nothing), and
-calling a write or exec job tool by name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
+`exec_propose`/`ssh_propose` (14; a proposal exposes and issues
+nothing), and calling a write, exec job, or `ssh_revoke` tool by
+name refuses and audits. phase 2b.2 (v0.3.3-phase2b2) adds signed
 self-update: tacitus proposes an exact github release (version, url,
 zip + exe sha256, changelog), oz approves or denies by passkey, and
 only then does the agent download, verify both hashes, safe-extract,
@@ -103,7 +104,29 @@ only, so approval issues the grant and jobs start explicitly via
 refusal, pending-leaves-queued, denial cooldown deferral, expiry,
 forged-answer refusal, claim/complete retry, ambient loop); the
 api-side intents routes and a live pickup on the Lenovo are still
-owed.
+owed. phase 3.5 (v0.5.0-phase35-ssh, Dec 18, 2026, agent slice;
+not installed on the Lenovo) adds the ssh grant kind: a temporary
+full user shell, honestly scoped by ttl + purpose + audit + key
+expiry, not by confinement. proposals originate as api intents
+(`local_ssh_propose`, picked up outbound like exec; `ssh_propose`
+is the same gate inbound) naming one ephemeral ed25519 public key,
+one declared cwd, ttl (default 3600s, hard max 14400s), and the
+purpose; oz's passkey approval authorizes the key for the config
+`ssh_user` in a managed `authorized_keys` (expiry-time,
+from=100.64.0.0/10, no forwarding), one live grant at a time.
+expiry/revoke (ssh_revoke, signed or local revoke-all, agent
+restart) removes the line and kills sessions; connect/disconnect
+are audited from the openssh log where available. health reports
+`ssh_available`; without the installer's one-time elevated sshd
+setup (marked Match block, managed-file acl, sshd + local-agent
+autostart set and verified) proposals refuse. `service_list`
+gained `start_type` and `name`/`name_contains` filters so
+autostart is verifiable by read. proof level: go gate tests
+(canonical fixture pinned byte-exact, page-echo zero diffs) and
+the phase3 proof's ssh segment (software authenticator, temp
+managed file); the approve-page ssh card, api intent route, and
+the Lenovo installer/sshd/session drill are parallel/owed. spec
+section 5 (ssh) has the contract.
 
 ## how it fits together
 
@@ -132,13 +155,15 @@ local-agent (go, stdlib only, windows service, binds 127.0.0.1 only)
 | `file_read` | text only, capped (default 1 MiB), binary refuses |
 | `file_stat` | size, mtime, optional sha256 (256 MiB cap) |
 | `process_list` | by memory desc; command lines omitted |
-| `service_list` | os services and state |
+| `service_list` | os services, state, and `start_type`; `name`/`name_contains` filters reach past the alphabetical cap |
 | `diagnose` | fixed catalog: `disk_suspects`, `recent_large_files`, `listening_ports` |
 | `grant_propose` | propose an exact grant scope for oz's phone approval; exposes/issues nothing |
-| `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant, update, or exec proposal (result carries `kind`) |
+| `grant_status` | pending / approved / denied (+ oz's text) / expired / applied / rolled_back for a grant, update, exec, or ssh proposal (result carries `kind`) |
 | `update_propose` | propose an exact self-update release for oz's phone approval; exposes/issues/downloads nothing |
 | `exec_propose` | legacy/internal only: propose an exact exec program allowlist inbound for oz's phone approval; the primary route is api intents picked up outbound (below). exposes/issues/runs nothing |
 | `exec_start` / `exec_status` / `exec_output` / `exec_kill` | job tools, only under a live exec grant (status/output/kill also while a job runs past grant expiry) |
+| `ssh_propose` | propose a temporary full-shell ssh grant (ephemeral ed25519 key, declared cwd, ttl, purpose) for oz's phone approval; primary route is api intents outbound. exposes/issues nothing |
+| `ssh_revoke` | end the live ssh grant (confirm + reason): key line removed, sessions killed; only exposed while a grant is live |
 
 `diagnose` is where "run a command" lives in R mode: pre-vetted,
 fixed-argv diagnostics. no caller-supplied argv and no shell in R;

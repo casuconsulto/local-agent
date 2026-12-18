@@ -1319,6 +1319,25 @@ exposes/issues nothing). `grant_status` reports kind ssh.
 `ssh_revoke` is exposed only while an ssh grant is live. deck
 fan-out and history ledger carry kind ssh like the other kinds.
 
+agent slice built Dec 18, 2026 (v0.5.0-phase35-ssh, not installed
+on the Lenovo): canonical object + pinned approve fixture
+byte-exact, proposal/approval/revoke/expiry/startup-clear,
+relay intent pickup for kind ssh (request fields exactly
+{public_key, cwd, reason, ttl_seconds}), session kill (windows
+sshd session process trees, blunt all-user-sessions attribution
+audited; linux /proc equivalent) and session audit polling
+(wevtutil fixed argv / journalctl, fingerprint-attributed
+connects, port-matched disconnects), installer sshd setup
+(marked Match block, managed acl, sshd + local-agent autostart
+set + verified), service_list start_type + name filters. config
+gains ssh_user / ssh_managed_dir / ssh_sshd_path (installer
+recorded; note older binaries reject unknown config fields, so
+rollback past the installer run needs the ssh fields removed
+from config first). proof level: go tests + integration ssh
+segment (software authenticator, temp managed file). owed:
+approve-page ssh card + casu-mcp intent route (parallel slices),
+Lenovo elevated installer run, live connect/revoke/expiry drill.
+
 ### screenshot — gated, not R (amended Dec 14, 2026)
 
 capture a rendered page as a png, primarily so tacitus can verify

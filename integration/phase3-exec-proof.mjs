@@ -1,5 +1,13 @@
 // phase 3 slice 3 integration proof: exec program-allowlist jobs
 // end to end minus the parts only a phone, prod, and windows prove.
+// extended Dec 18, 2026 with the phase 3.5 ssh segment: ssh caps,
+// proposal payload kind ssh, software-authenticator approval of
+// the canonical echo, managed authorized_keys line written in the
+// temp config, second-proposal refusal while live, ssh_revoke
+// removes the line. the approve page ssh card is a parallel slice,
+// so the ssh approval is signed directly (like the kind-confusion
+// segments), not through page logic; sshd itself, the windows
+// session kill, and the installer Match block are Lenovo proof.
 //
 // LABELS, honestly: same scaffolding as integration/phase2b-proof.mjs
 // (generated ES256 software authenticator constructing real webauthn
@@ -19,12 +27,12 @@
 // canonical_bytes/hash/challenge byte-exact (exec_vectors rules),
 // page renders the exact exec card (red code-execution banner,
 // interpreter warning, not-a-sandbox, argv template with typed
-// slots, no narrowing), approve exact scope, exec tools appear (17),
+// slots, no narrowing), approve exact scope, exec tools appear (18),
 // disallowed starts refuse (entry/slot/confirm/argv-field), allowed
 // entry runs real node + output, exact replay refused, kind
 // confusion both ways (signed exec vs grant pending, signed grant
 // vs exec pending), signed revoke-all kills the running sleeper and
-// the exec tools vanish (13, mode R), audit chain + arc.
+// the exec tools vanish (14, mode R), audit chain + arc.
 //
 // usage: node integration/phase3-exec-proof.mjs [--bin path]
 //        [--approve-dir path] [--go path] [--keep]
@@ -191,8 +199,8 @@ function makeFakeRelay(relayKey) {
       // mirror prod relay kind validation: top-level and proposal.kind
       // (absent = grant) must agree and be grant|update|exec.
       const kinds = [body.kind, body.proposal?.kind].filter((k) => k !== undefined && k !== null);
-      if (kinds.some((k) => !["grant", "update", "exec"].includes(k)) || new Set(kinds).size > 1) {
-        return send(400, { ok: false, error: "proposal kind must be grant, update, or exec" });
+      if (kinds.some((k) => !["grant", "update", "exec", "ssh"].includes(k)) || new Set(kinds).size > 1) {
+        return send(400, { ok: false, error: "proposal kind must be grant, update, exec, or ssh" });
       }
       const ex = proposals.get(body.request_id);
       proposals.set(body.request_id, { payload: body, response: ex?.response ?? null });
@@ -366,7 +374,7 @@ try {
   }
   const versionOut = execFileSync(bin, ["version"], { encoding: "utf8" }).trim();
   console.log("agent: " + versionOut);
-  check("agent version is phase3 exec", versionOut.includes("phase3-exec"), versionOut);
+  check("agent version is phase35 ssh", versionOut.includes("phase35-ssh"), versionOut);
 
   const freePort = () => new Promise((res) => {
     const s = createServer();
@@ -386,6 +394,19 @@ try {
     "--profile-root", home, "--relay-base-url", fakeBase], { encoding: "utf8" });
   const cfg = JSON.parse(readFileSync(configPath, "utf8"));
   cfg.admin_port = adminPort;
+  // phase 3.5 ssh setup in the temp config: installer simulation.
+  // ssh_user is the current os user so the linux session-kill
+  // lookup resolves; ssh_sshd_path points at the agent binary
+  // itself (an existing file) since this vm has no sshd.
+  const sshUser = process.env.USER || "oz";
+  const sshManagedDir = join(configDir, "ssh");
+  mkdirSync(sshManagedDir, { recursive: true });
+  const sshManagedFile = join(sshManagedDir, "authorized_keys");
+  writeFileSync(sshManagedFile,
+    'expiry-time="20200101000000",from="100.64.0.0/10" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFEzOVLQU6MAydp2gEC5crfD+DCgNrYhyTxPrfAv9awJ local-agent-ssh:ssh-stale-from-last-boot\n');
+  cfg.ssh_user = sshUser;
+  cfg.ssh_managed_dir = sshManagedDir;
+  cfg.ssh_sshd_path = bin;
   writeFileSync(configPath, JSON.stringify(cfg, null, 2));
   relay = makeFakeRelay(cfg.relay_key);
   await new Promise((res) => relay.server.listen(relayPort, "127.0.0.1", res));
@@ -396,6 +417,8 @@ try {
   const healthz = () => fetch(`http://127.0.0.1:${agentPort}/healthz`).then((r) => r.json()).catch(() => null);
   const hz = await waitFor("agent healthz", async () => { const h = await healthz(); return h?.status === "ok" && h; });
   check("agent up, mode R", hz.mode === "R", JSON.stringify(hz));
+  check("startup cleared stale managed ssh line (no grant survives restart)",
+    readFileSync(sshManagedFile, "utf8").trim() === "");
 
   let rpcId = 0;
   async function mcp(method, params = {}) {
@@ -426,8 +449,9 @@ try {
   }
   const execTools = ["exec_start", "exec_status", "exec_output", "exec_kill"];
   const names0 = await toolNames();
-  check("R mode: 13 tools incl exec_propose, zero exec job/write tools",
-    names0.length === 13 && names0.includes("exec_propose") &&
+  check("R mode: 14 tools incl exec_propose + ssh_propose, zero exec job/write tools",
+    names0.length === 14 && names0.includes("exec_propose") && names0.includes("ssh_propose") &&
+    !names0.includes("ssh_revoke") &&
     execTools.every((t) => !names0.includes(t)) && !names0.includes("file_delete"),
     names0.join(","));
   const unexposed = await callTool("exec_start",
@@ -498,8 +522,8 @@ try {
     const r = await callTool("exec_propose", a);
     check(name, r.isError === true, JSON.stringify(r).slice(0, 200));
   }
-  check("cap refusals left nothing pending, still 13 tools",
-    (await statusOf("")).status !== "pending" && (await toolNames()).length === 13);
+  check("cap refusals left nothing pending, still 14 tools",
+    (await statusOf("")).status !== "pending" && (await toolNames()).length === 14);
 
   let lastProposalAt = 0;
   async function propose(tool, argsObj) {
@@ -541,8 +565,8 @@ try {
       b64url(sha256(challengeInput(payloadA.canonical_bytes,
         b64urlDecode(payloadA.nonce_b64url), NODE))) === payloadA.challenge_b64url);
   }
-  check("exec_propose alone exposes nothing: 13 tools, mode R, exec_start refuses",
-    (await toolNames()).length === 13 && (await healthz()).mode === "R" &&
+  check("exec_propose alone exposes nothing: 14 tools, mode R, exec_start refuses",
+    (await toolNames()).length === 14 && (await healthz()).mode === "R" &&
     (await callTool("exec_start", { entry_index: 0, confirm: true, reason: "pending probe" })).isError === true);
   const stPending = await statusOf(pA.request_id);
   check("grant_status reports pending exec with grant id + cwd",
@@ -586,8 +610,8 @@ try {
     stA.kind === "exec" && !!stA.grant_id && stA.key_name === "iphone-proof",
     JSON.stringify(stA));
   const namesExec = await toolNames();
-  check("tools/list: 17 with exec job tools, no file write tools",
-    namesExec.length === 17 && execTools.every((t) => namesExec.includes(t)) &&
+  check("tools/list: 18 with exec job tools, no file write tools",
+    namesExec.length === 18 && execTools.every((t) => namesExec.includes(t)) &&
     !namesExec.includes("file_delete") && !namesExec.includes("file_write"),
     namesExec.join(","));
   check("health mode R+grant with live exec grant", (await healthz()).mode === "R+grant");
@@ -721,9 +745,15 @@ try {
     $("#status").innerHTML);
   await sleep(2600); // pollRelayOnce rate limit is the 2s poll interval
   await statusOf("");
-  const namesAfter = await toolNames();
-  check("revoke-all: exec tools vanish, back to 13, mode R",
-    namesAfter.length === 13 && execTools.every((t) => !namesAfter.includes(t)) &&
+  // status/output/kill stay exposed while the killed job's exit is
+  // still being reaped; wait for the vanish, bounded.
+  let namesAfter = await toolNames();
+  for (let i = 0; i < 40 && namesAfter.length !== 14; i++) {
+    await sleep(500);
+    namesAfter = await toolNames();
+  }
+  check("revoke-all: exec tools vanish, back to 14, mode R",
+    namesAfter.length === 14 && execTools.every((t) => !namesAfter.includes(t)) &&
     (await healthz()).mode === "R", namesAfter.join(","));
   // job state after revoke: observe tools are gone, so read the audit
   // arc below; the sleeper must not still be running -- its log must
@@ -734,6 +764,97 @@ try {
   check("fake relay saw no agent auth failures", relay.authFailures === 0,
     String(relay.authFailures));
 
+  // --- phase 3.5 ssh segment ---
+  {
+    const health0 = structured(await callTool("health", {}));
+    check("health reports ssh_available with temp installer setup",
+      health0.ssh_available === true && health0.live_ssh_grant === false,
+      JSON.stringify(health0));
+    // ephemeral ed25519 keypair, public key in openssh wire form
+    const { publicKey: sshPub } = generateKeyPairSync("ed25519");
+    const rawPub = Buffer.from(sshPub.export({ format: "jwk" }).x, "base64url");
+    const wireField = (b) => { const n = Buffer.alloc(4); n.writeUInt32BE(b.length); return Buffer.concat([n, b]); };
+    const wire = Buffer.concat([wireField(Buffer.from("ssh-ed25519")), wireField(rawPub)]);
+    const sshPublicKey = "ssh-ed25519 " + wire.toString("base64");
+    const sshFingerprint = "SHA256:" + sha256(wire).toString("base64").replace(/=+$/, "");
+    const sshArgs = (over) => ({
+      public_key: sshPublicKey, cwd: scratch, ttl_seconds: 3600,
+      reason: "phase 3.5 proof: sequential debug session", ...over,
+    });
+    for (const [name, a] of [
+      ["ssh key with comment refused at propose", sshArgs({ public_key: sshPublicKey + " tacitus@vm" })],
+      ["ssh ttl over 240m cap refused at propose", sshArgs({ ttl_seconds: 14401 })],
+      ["ssh cwd outside allow roots refused at propose", sshArgs({ cwd: home })],
+    ]) {
+      const r = await callTool("ssh_propose", a);
+      check(name, r.isError === true, JSON.stringify(r).slice(0, 200));
+    }
+    const pS = structured(await propose("ssh_propose", sshArgs({})));
+    check("ssh proposal pending, kind ssh, fingerprint + full_shell in view",
+      pS.status === "pending" && pS.kind === "ssh" &&
+      pS.fingerprint === sshFingerprint && pS.full_shell === true &&
+      pS.user === sshUser, JSON.stringify(pS).slice(0, 300));
+    await waitFor("ssh proposal in fake relay", () => relay.proposals.has(pS.request_id));
+    const payloadS = relay.proposals.get(pS.request_id).payload;
+    check("relay payload kind ssh top-level and inside proposal, ssh object both slots",
+      payloadS.kind === "ssh" && payloadS.proposal?.kind === "ssh" &&
+      payloadS.ssh?.action === "ssh" && payloadS.proposal?.action === "ssh" &&
+      payloadS.ssh.public_key === sshPublicKey && payloadS.ssh.user === sshUser,
+      JSON.stringify({ kind: payloadS.kind, inner: payloadS.proposal?.kind }));
+    check("ssh canonical hash + challenge cross-check",
+      sha256(Buffer.from(payloadS.canonical_bytes, "utf8")).toString("hex") === payloadS.canonical_hash &&
+      b64url(sha256(Buffer.concat([
+        Buffer.from(payloadS.canonical_bytes, "utf8"),
+        Buffer.from(payloadS.nonce_b64url, "base64url"),
+        Buffer.from(NODE, "utf8"),
+      ]))) === payloadS.challenge_b64url);
+    check("ssh_propose alone authorizes nothing: managed file empty, 14 tools",
+      readFileSync(sshManagedFile, "utf8").trim() === "" &&
+      (await toolNames()).length === 14);
+    const stSpending = await statusOf(pS.request_id);
+    check("grant_status reports pending ssh with user + fingerprint",
+      stSpending.status === "pending" && stSpending.kind === "ssh" &&
+      stSpending.user === sshUser && stSpending.fingerprint === sshFingerprint,
+      JSON.stringify(stSpending));
+    // sign exactly what the page echoes: JSON.parse(canonical_bytes)
+    const signedSSH = JSON.parse(payloadS.canonical_bytes);
+    const assertion = authenticator.assertionJSON(
+      Buffer.from(payloadS.challenge_b64url, "base64url"));
+    const respS = await postAnswer(pS.request_id,
+      { kind: "approval", request_id: pS.request_id, ssh: signedSSH, assertion });
+    check("relay accepted signed ssh approval", respS.status === 200);
+    const stS = await waitStatus(pS.request_id, (s) => s.status === "approved");
+    check("agent verified + issued ssh grant (kind ssh, key named)",
+      stS.kind === "ssh" && !!stS.grant_id && stS.key_name === "iphone-proof",
+      JSON.stringify(stS));
+    const managed = readFileSync(sshManagedFile, "utf8");
+    check("managed line written: expiry-time, tailnet from, no forwarding, key, grant comment",
+      managed.includes('expiry-time="') && managed.includes('from="100.64.0.0/10"') &&
+      managed.includes("no-agent-forwarding") && managed.includes("no-port-forwarding") &&
+      managed.includes("no-X11-forwarding") && managed.includes(sshPublicKey) &&
+      managed.includes("local-agent-ssh:" + stS.grant_id), managed);
+    const namesSSH = await toolNames();
+    check("tools/list: 15 with ssh_revoke while grant live, mode R+grant",
+      namesSSH.length === 15 && namesSSH.includes("ssh_revoke") &&
+      (await healthz()).mode === "R+grant", namesSSH.join(","));
+    const healthLive = structured(await callTool("health", {}));
+    check("health reports live ssh grant", healthLive.live_ssh_grant === true,
+      JSON.stringify(healthLive));
+    const second = await propose("ssh_propose", sshArgs({ reason: "second while live" }));
+    check("second ssh proposal while one live refuses", second.isError === true,
+      JSON.stringify(second).slice(0, 200));
+    const noConfirm = await callTool("ssh_revoke", { reason: "no confirm" });
+    check("ssh_revoke without confirm refuses, line intact",
+      noConfirm.isError === true && readFileSync(sshManagedFile, "utf8").includes(sshPublicKey));
+    const revoked = structured(await callTool("ssh_revoke",
+      { confirm: true, reason: "phase 3.5 proof done" }));
+    check("ssh_revoke ends grant", revoked.status === "revoked" && revoked.grant_id === stS.grant_id,
+      JSON.stringify(revoked));
+    check("managed line removed by revoke, back to 14 tools, mode R",
+      readFileSync(sshManagedFile, "utf8").trim() === "" &&
+      (await toolNames()).length === 14 && (await healthz()).mode === "R");
+  }
+
   // audit chain + event arc
   await sleep(1000);
   const auditOut = execFileSync(bin, ["audit", "verify", "--config", configPath], { encoding: "utf8" });
@@ -742,7 +863,9 @@ try {
   const auditText = readFileSync(join(configDir, "audit.jsonl"), "utf8");
   for (const ev of ["proposal_created", "proposal_refused", "exec_grant_issued",
     "exec_job_started", "exec_job_exited", "exec_job_refused",
-    "approval_refused", "grant_revoke_all"]) {
+    "approval_refused", "grant_revoke_all", "ssh_managed_cleared",
+    "ssh_grant_issued", "ssh_key_authorized", "ssh_grant_revoked",
+    "ssh_key_removed", "ssh_sessions_killed"]) {
     check("audit contains " + ev,
       auditText.includes(`"event":"${ev}"`) || auditText.includes(`"event": "${ev}"`));
   }
