@@ -349,6 +349,29 @@ func (s *approveState) activeApprovers() int {
 	return n
 }
 
+// approverCredentialIDsLocked lists active approver credential
+// ids for proposal/enrollment relay payloads. credential ids
+// are not secret (the approve login challenge returns its
+// registry's ids the same way); naming them lets the page pass
+// allowCredentials so the authenticator offers only enrolled
+// approvers for signing. without it, the approve login
+// passkey — same rp, server-side registry (casu-mcp
+// passkeys.json), signs nothing — is offered too, and signing
+// with it is refused here as unenrolled, burning the proposal
+// (dec 18 2026 ssh incident). empty slice, never nil: the page
+// distinguishes "no approvers enrolled" (refuse pre-ceremony
+// with the enrollment path) from an old agent that omits the
+// field entirely. caller holds s.mu (proposal views do).
+func (s *approveState) approverCredentialIDsLocked() []string {
+	ids := []string{}
+	for _, ap := range s.approvers {
+		if ap.Status == "active" {
+			ids = append(ids, ap.CredentialID)
+		}
+	}
+	return ids
+}
+
 // setOutcomeLocked records the latest proposal outcome and, for
 // api-intent proposals, retains it by request_id until the relay
 // completion lands (relay.go forgets it then).
@@ -570,6 +593,9 @@ func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
 		"rp_id":              approvalRPID,
 		"origin":             approvalOrigin,
 		"path_normalization": pathNormalization(),
+		// active approvers only: page allowCredentials, so the
+		// approve login passkey is never offered for signing.
+		"approver_credential_ids": a.approve.approverCredentialIDsLocked(),
 	}
 }
 
@@ -723,10 +749,24 @@ func (s *approveState) lookupApproverLocked(credentialID string) (*approver, err
 	}
 	ap := s.findApprover(credentialID)
 	if ap == nil {
-		return nil, errors.New("assertion from an unenrolled key refused")
+		// name the registry and the enroll path: the dec 18
+		// 2026 ssh refusal was an approve login passkey (casu-mcp
+		// passkeys.json, saved through the approve page) signing
+		// a proposal — right refusal, useless message.
+		return nil, errors.New("assertion from an unenrolled key refused: " +
+			"this credential is not a local-agent approver (not in " +
+			"approvers.json on the laptop). an approve login passkey " +
+			"(server-side registry, deck cards) cannot sign " +
+			"proposals. enroll this authenticator as an approver: " +
+			"run `local-agent approve enroll --name <name>` in an " +
+			"elevated window on the laptop, enter the one-time code " +
+			"at approve.casuconsulto.click, confirm the fingerprint " +
+			"in the cli, then re-propose")
 	}
 	if ap.Status != "active" {
-		return nil, fmt.Errorf("assertion from revoked key %q refused", ap.Name)
+		return nil, fmt.Errorf("assertion from revoked approver key %q refused: "+
+			"re-enroll it with `local-agent approve enroll --name <name>` "+
+			"in an elevated window on the laptop, then re-propose", ap.Name)
 	}
 	return ap, nil
 }
@@ -1490,6 +1530,9 @@ func (a *agent) enrollmentRelayPayloadLocked() map[string]any {
 		"test_challenge_b64url":   b64urlEncode(challengeFor(enrollCanonicalBytes("enroll_test", e.id, a.cfg.NodeName), e.nonce, a.cfg.NodeName)),
 		"rp_id":                   approvalRPID,
 		"origin":                  approvalOrigin,
+		// page excludeCredentials: never re-create an enrolled
+		// approver credential during a new ceremony.
+		"approver_credential_ids": a.approve.approverCredentialIDsLocked(),
 		"user_id_b64url":          b64urlEncode(userID[:16]),
 		"user_name":               "oz@" + a.cfg.NodeName,
 		"expires_at":              e.expiresAt.UTC().Format(time.RFC3339),

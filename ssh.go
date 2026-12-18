@@ -931,6 +931,9 @@ func (a *agent) sshProposalViewLocked(p *pendingProposal) map[string]any {
 		"rp_id":              approvalRPID,
 		"origin":             approvalOrigin,
 		"path_normalization": pathNormalization(),
+		// active approvers only: page allowCredentials (see
+		// approverCredentialIDsLocked).
+		"approver_credential_ids": a.approve.approverCredentialIDsLocked(),
 		// flat summary for the page card / push doorbell:
 		"user":             g.User,
 		"cwd":              g.Cwd,

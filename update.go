@@ -380,6 +380,9 @@ func (a *agent) updateProposalViewLocked(p *pendingProposal) map[string]any {
 		"approval_url":     approvalOrigin + "/?request=" + p.requestID,
 		"rp_id":            approvalRPID,
 		"origin":           approvalOrigin,
+		// active approvers only: page allowCredentials (see
+		// approverCredentialIDsLocked).
+		"approver_credential_ids": a.approve.approverCredentialIDsLocked(),
 		// flat summary for the page card / push doorbell:
 		"version":         u.Version,
 		"current_version": u.CurrentVersion,

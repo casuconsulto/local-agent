@@ -835,6 +835,9 @@ func (a *agent) execProposalViewLocked(p *pendingProposal) map[string]any {
 		"rp_id":              approvalRPID,
 		"origin":             approvalOrigin,
 		"path_normalization": pathNormalization(),
+		// active approvers only: page allowCredentials (see
+		// approverCredentialIDsLocked).
+		"approver_credential_ids": a.approve.approverCredentialIDsLocked(),
 		// flat summary for the page card / push doorbell:
 		"cwd":              g.Cwd,
 		"entries":          g.Entries,
