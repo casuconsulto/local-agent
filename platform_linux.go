@@ -104,13 +104,25 @@ func osServices(ctx context.Context) ([]serviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	// start_type from list-unit-files (enabled/disabled/static/
+	// masked/...), merged by unit name; a failure here degrades
+	// to no start_type, never to no services.
+	startTypes := map[string]string{}
+	if filesOut, err := runFixed(ctx, 15*time.Second, "systemctl", "list-unit-files", "--type=service", "--no-pager", "--no-legend", "--plain"); err == nil {
+		for _, line := range strings.Split(string(filesOut), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				startTypes[f[0]] = f[1]
+			}
+		}
+	}
 	var svcs []serviceInfo
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 4 {
 			continue
 		}
-		svcs = append(svcs, serviceInfo{Name: f[0], State: f[2] + "/" + f[3]})
+		svcs = append(svcs, serviceInfo{Name: f[0], State: f[2] + "/" + f[3], StartType: startTypes[f[0]]})
 	}
 	return svcs, nil
 }

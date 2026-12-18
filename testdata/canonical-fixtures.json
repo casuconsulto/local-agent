@@ -358,6 +358,64 @@
       "challenge_b64url": "t5OectL1ooPLgvNIZpGSsO7THQrdspZc0_MG6QY4eLQ"
     }
   ],
+  "canonical_ssh_rules": [
+    "json object, keys sorted lexicographically, no whitespace, utf-8, no html escaping of <>& (JSON.stringify semantics)",
+    "every field explicit: action, cwd, expires_at, id, issued_at, issued_by, node_id, public_key, reason, ttl_seconds, user (kind is the relay discriminator, excluded)",
+    "action is always ssh; issued_by oz-phone-passkey; ttl_seconds default 3600, hard max 14400; expires_at = issued_at + ttl_seconds",
+    "cwd normalized like grant paths (windows: backslashes to slashes, cleaned, lowercased; posix: cleaned, case preserved); declared intent, sshd does not enforce it",
+    "public_key exactly ssh-ed25519 <base64>, no comment; fingerprint is SHA256:<base64 unpadded> of the wire bytes, derived, not a signed field",
+    "times utc rfc3339 seconds; reason must not contain U+2028/U+2029 (agent refuses)"
+  ],
+  "ssh_vectors": [
+    {
+      "name": "ssh-windows-pinned",
+      "path_normalization": "windows",
+      "ssh": {
+        "kind": "ssh",
+        "action": "ssh",
+        "cwd": "C:\\Users\\oz\\Documents\\Proj",
+        "expires_at": "2026-12-18T20:00:00Z",
+        "id": "ssh-20261218-190000-a1b2c3",
+        "issued_at": "2026-12-18T19:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "node_id": "flyusa-32",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFEzOVLQU6MAydp2gEC5crfD+DCgNrYhyTxPrfAv9awJ",
+        "reason": "sequential debug <multi-step> & fix — next command depends on last output",
+        "ttl_seconds": 3600,
+        "user": "oz"
+      },
+      "canonical_bytes": "{\"action\":\"ssh\",\"cwd\":\"c:/users/oz/documents/proj\",\"expires_at\":\"2026-12-18T20:00:00Z\",\"id\":\"ssh-20261218-190000-a1b2c3\",\"issued_at\":\"2026-12-18T19:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"node_id\":\"flyusa-32\",\"public_key\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFEzOVLQU6MAydp2gEC5crfD+DCgNrYhyTxPrfAv9awJ\",\"reason\":\"sequential debug <multi-step> & fix — next command depends on last output\",\"ttl_seconds\":3600,\"user\":\"oz\"}",
+      "canonical_sha256": "416989e4f236e52b558192dbab3762ae6c00e2d5d43d6bd41173c4653f22312c",
+      "fingerprint": "SHA256:2iFSwFPx7JCuS3xkCmyWi6/75fGrZ+YWPF9f8f1dH44",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "FKJnmbvaxWIEEII365LlvBN3kooCKxCM347ylyF_hdU"
+    },
+    {
+      "name": "ssh-posix-mixed-case",
+      "path_normalization": "posix",
+      "ssh": {
+        "kind": "ssh",
+        "action": "ssh",
+        "cwd": "/home/oz/Documents/Proj",
+        "expires_at": "2026-12-18T23:00:00Z",
+        "id": "ssh-20261218-190000-d4e5f6",
+        "issued_at": "2026-12-18T19:00:00Z",
+        "issued_by": "oz-phone-passkey",
+        "node_id": "flyusa-32",
+        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFEzOVLQU6MAydp2gEC5crfD+DCgNrYhyTxPrfAv9awJ",
+        "reason": "posix mixed-case cwd stays case-preserved",
+        "ttl_seconds": 14400,
+        "user": "oz"
+      },
+      "canonical_bytes": "{\"action\":\"ssh\",\"cwd\":\"/home/oz/Documents/Proj\",\"expires_at\":\"2026-12-18T23:00:00Z\",\"id\":\"ssh-20261218-190000-d4e5f6\",\"issued_at\":\"2026-12-18T19:00:00Z\",\"issued_by\":\"oz-phone-passkey\",\"node_id\":\"flyusa-32\",\"public_key\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFEzOVLQU6MAydp2gEC5crfD+DCgNrYhyTxPrfAv9awJ\",\"reason\":\"posix mixed-case cwd stays case-preserved\",\"ttl_seconds\":14400,\"user\":\"oz\"}",
+      "canonical_sha256": "7faec7010a09c40845ea344a0c1bd29d169b4230449443068e0c2b215c6ca3cf",
+      "fingerprint": "SHA256:2iFSwFPx7JCuS3xkCmyWi6/75fGrZ+YWPF9f8f1dH44",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "uFmVPpxBXQ2zti7LrTQ4Mbbt4iKjZ57m2tbfxRhCJ80"
+    }
+  ],
   "windows_path_vectors": [
     {
       "input": "C:\\Users\\OZ\\Downloads\\",

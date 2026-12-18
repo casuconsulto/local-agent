@@ -20,12 +20,13 @@ import (
 // read tools are always exposed. write tools (phase 2a) appear in
 // tools/list only while a live grant covers them; in R mode the list is
 // exactly the 9 reads plus grant_propose/grant_status/update_propose/
-// exec_propose (phases 2b/2b.2/3: a proposal exposes nothing and
-// issues nothing; only oz's passkey signature over the exact scope,
-// release, or exec allowlist can do that), and calling a write tool
-// refuses and audits. the exec job tools appear only under a live
-// exec grant (status/output/kill also while a job runs past grant
-// expiry). screenshot does not exist in this build.
+// exec_propose/ssh_propose (phases 2b/2b.2/3/3.5: a proposal exposes
+// nothing and issues nothing; only oz's passkey signature over the
+// exact scope, release, exec allowlist, or ssh scope can do that),
+// and calling a write tool refuses and audits. the exec job tools
+// appear only under a live exec grant (status/output/kill also while
+// a job runs past grant expiry); ssh_revoke only while an ssh grant
+// is live. screenshot does not exist in this build.
 
 type toolDef struct {
 	Name        string         `json:"name"`
@@ -72,10 +73,12 @@ func readToolDefs() []toolDef {
 				"limit":         prop("integer", "max entries, default 50, max 500"),
 				"name_contains": prop("string", "case-insensitive name filter"),
 			})},
-		{"service_list", "os services and their state",
+		{"service_list", "os services with state and start_type (automatic/automatic (delayed)/manual/disabled on windows; enabled/disabled/static on linux), so autostart is verifiable. filter by name (exact) or name_contains (substring, name or display name) to reach services past the alphabetical cap, e.g. sshd",
 			schema(map[string]any{
-				"state": prop("string", "optional state filter, e.g. Running"),
-				"limit": prop("integer", "max entries, default 200, max 1000"),
+				"state":         prop("string", "optional state filter, e.g. Running"),
+				"name":          prop("string", "optional exact service name filter, case-insensitive, e.g. sshd"),
+				"name_contains": prop("string", "optional substring filter over name and display name, case-insensitive"),
+				"limit":         prop("integer", "max entries, default 200, max 1000"),
 			})},
 		{"diagnose", "fixed read-only diagnostics by name: disk_suspects, recent_large_files, listening_ports. no caller argv, no shell",
 			schema(map[string]any{
@@ -152,9 +155,9 @@ func proposalToolDefs() []toolDef {
 				"recursive_paths": strArray("exact paths recursive dir_delete may remove (must match a paths entry)"),
 				"reason":          prop("string", "why this grant, shown to oz on the approval page and audited"),
 			}, "verbs", "paths", "reason")},
-		{"grant_status", "status of a grant or update proposal (result carries kind): pending, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown. omit request_id for the latest",
+		{"grant_status", "status of a grant, update, exec, or ssh proposal (result carries kind): pending, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown. omit request_id for the latest",
 			schema(map[string]any{
-				"request_id": prop("string", "request id from grant_propose or update_propose (optional)"),
+				"request_id": prop("string", "request id from grant_propose, update_propose, exec_propose, or ssh_propose (optional)"),
 			})},
 		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; one pending request across grant and update, 5-minute expiry, denial cooldown. ask oz in chat first, with the version, changelog, and why",
 			schema(map[string]any{
@@ -165,7 +168,7 @@ func proposalToolDefs() []toolDef {
 				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
 				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
 			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
-		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, and exec, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
+		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, exec, and ssh, 5-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
 			schema(map[string]any{
 				"entries":         map[string]any{"type": "array", "description": "1-8 allowlist entries: {program, args, env}", "items": map[string]any{"type": "object"}},
 				"cwd":             prop("string", "existing directory inside an allow root; every job runs there"),
@@ -174,6 +177,13 @@ func proposalToolDefs() []toolDef {
 				"ttl_seconds":     prop("integer", "grant lifetime seconds (window to start jobs; default from config, hard max enforced)"),
 				"reason":          prop("string", "why this exec scope, shown to oz on the approval page and audited"),
 			}, "entries", "cwd", "reason")},
+		{"ssh_propose", "propose a temporary full-shell ssh grant for oz to approve or deny from his phone with a passkey signature: one ephemeral ed25519 public key (generate a fresh keypair per grant; the private key never transits), one cwd inside the allow roots (declared starting directory, shown on the card; sshd does not enforce it), ttl_seconds (default 3600, hard max 14400), reason (the purpose). on approval the key is authorized for the config ssh_user with expiry-time, from=100.64.0.0/10, and no forwarding; this is a full user shell, not a sandbox, and one live ssh grant at a time. proposals normally originate as api intents picked up outbound from the relay; this inbound tool is the same gate. exposes nothing and issues nothing; one pending request across grant, update, exec, and ssh, 5-minute expiry, denial cooldown. ask oz in chat first, with the purpose, cwd, ttl, and key fingerprint",
+			schema(map[string]any{
+				"public_key":  prop("string", "exactly one ed25519 public key, ssh-ed25519 <base64>, no comment"),
+				"cwd":         prop("string", "existing directory inside an allow root; declared starting directory"),
+				"ttl_seconds": prop("integer", "grant lifetime seconds, default 3600, hard max 14400"),
+				"reason":      prop("string", "the purpose, shown to oz on the approval page and audited"),
+			}, "public_key", "cwd", "reason")},
 	}
 }
 
@@ -184,7 +194,7 @@ var allowedArgs = map[string]map[string]bool{
 	"file_read":      {"path": true, "max_bytes": true},
 	"file_stat":      {"path": true, "hash": true},
 	"process_list":   {"limit": true, "name_contains": true},
-	"service_list":   {"state": true, "limit": true},
+	"service_list":   {"state": true, "name": true, "name_contains": true, "limit": true},
 	"diagnose":       {"name": true, "days": true, "min_bytes": true, "limit": true},
 	"file_create":    {"path": true, "content": true, "confirm": true, "reason": true},
 	"dir_create":     {"path": true, "confirm": true, "reason": true},
@@ -201,6 +211,8 @@ var allowedArgs = map[string]map[string]bool{
 	"exec_status":    {"job_id": true},
 	"exec_output":    {"job_id": true, "offset": true, "max_bytes": true},
 	"exec_kill":      {"job_id": true, "confirm": true, "reason": true},
+	"ssh_propose":    {"public_key": true, "cwd": true, "ttl_seconds": true, "reason": true},
+	"ssh_revoke":     {"confirm": true, "reason": true},
 }
 
 type agent struct {
@@ -209,6 +221,7 @@ type agent struct {
 	audit   *auditLog
 	grants  *grantStore
 	exec    *execStore
+	ssh     *sshStore
 	caps    grantCaps
 	approve *approveState
 	relay   *relayClient // nil when relay unconfigured
@@ -229,9 +242,14 @@ type agent struct {
 	// execLogCapOverride shrinks the 64MiB job log cap in tests so
 	// truncation is exercisable without writing 64MiB. production 0.
 	execLogCapOverride int64
-	restartMode        string // "" = scm on windows, exec elsewhere
-	updatePID          int    // 0 = os.Getpid; tests point at a dummy process
-	exitProcess        func(int)
+	// phase 3.5 ssh seams, tests only, never reachable from the
+	// tool surface: availability, session kill, session log.
+	sshAvailableHook func() (bool, string)
+	sshKillHook      func(user, fingerprint string) (sshKillResult, error)
+	sshLogHook       func(g *sshGrant, since time.Time) ([]sshLogEvent, error)
+	restartMode      string // "" = scm on windows, exec elsewhere
+	updatePID        int    // 0 = os.Getpid; tests point at a dummy process
+	exitProcess      func(int)
 }
 
 // newAgent wires an agent in R mode: the grant store starts empty, which
@@ -256,11 +274,15 @@ func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
 	}
 	a := &agent{
 		cfg: cfg, policy: policy, audit: audit,
-		grants: newGrantStore(), exec: newExecStore(), caps: caps, approve: newApproveState(cfg),
+		grants: newGrantStore(), exec: newExecStore(), ssh: newSSHStore(), caps: caps, approve: newApproveState(cfg),
 		started: time.Now(), currentVersion: version,
 		healthWindow: updateHealthWindow, exitProcess: os.Exit,
 	}
 	a.relay = newRelayClient(a)
+	// phase 3.5: no managed key line survives restart (grants are
+	// memory-only; a surviving line would be a grant nobody
+	// approved in this boot).
+	a.clearSSHManagedAtStartup()
 	return a
 }
 
@@ -284,16 +306,17 @@ func (a *agent) mode() string {
 	a.auditExpired(expired)
 	execGrants, execExpired := a.exec.list()
 	a.auditExecExpired(execExpired)
-	if n > 0 || len(execGrants) > 0 || a.exec.runningJobs() > 0 {
+	if n > 0 || len(execGrants) > 0 || a.exec.runningJobs() > 0 || a.liveSSHGrant() != nil {
 		return "R+grant"
 	}
 	return "R"
 }
 
 // listTools is the dynamic tools/list: 9 reads + grant_propose/
-// grant_status/update_propose/exec_propose always (13 in R), plus
-// exactly the write tools live grants expose, plus the exec job
-// tools a live exec grant (or a still-running job) exposes.
+// grant_status/update_propose/exec_propose/ssh_propose always
+// (14 in R), plus exactly the write tools live grants expose,
+// plus the exec job tools a live exec grant (or a still-running
+// job) exposes, plus ssh_revoke while an ssh grant is live.
 func (a *agent) listTools() []toolDef {
 	defs := readToolDefs()
 	defs = append(defs, proposalToolDefs()...)
@@ -305,6 +328,7 @@ func (a *agent) listTools() []toolDef {
 		}
 	}
 	defs = append(defs, a.execToolDefs()...)
+	defs = append(defs, a.sshToolDefs()...)
 	return defs
 }
 
@@ -463,6 +487,24 @@ func parseExecArgs(args map[string]any) (execRequest, error) {
 	return req, nil
 }
 
+// parseSSHArgs turns ssh_propose arguments into the same
+// sshRequest shape api intents carry, via the strict json
+// decoder, so caps and canonicalization are one path.
+func parseSSHArgs(args map[string]any) (sshRequest, error) {
+	data, err := json.Marshal(args)
+	if err != nil {
+		return sshRequest{}, err
+	}
+	req, err := parseSSHRequestJSON(data)
+	if err != nil {
+		return sshRequest{}, fmt.Errorf("ssh_propose arguments: %w", err)
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return sshRequest{}, errors.New("reason is required: oz reads it on the approval page")
+	}
+	return req, nil
+}
+
 func (a *agent) callTool(ctx context.Context, name string, args map[string]any) (any, *callMeta, error) {
 	allowed, known := allowedArgs[name]
 	if !known {
@@ -506,6 +548,13 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 	if isExecJobTool(name) {
 		return a.callExecTool(name, args)
 	}
+	if name == "ssh_revoke" {
+		if a.liveSSHGrant() == nil {
+			return nil, &callMeta{verb: "ssh", mutation: true},
+				errors.New("tool \"ssh_revoke\" is not exposed: no live ssh grant")
+		}
+		return a.sshRevokeTool(args)
+	}
 	read := func(v any, err error) (any, *callMeta, error) {
 		return v, &callMeta{verb: "R"}, err
 	}
@@ -534,6 +583,13 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			return read(nil, err)
 		}
 		return read(a.proposeExec(req))
+	case "ssh_propose":
+		a.pollRelayOnce()
+		req, err := parseSSHArgs(args)
+		if err != nil {
+			return read(nil, err)
+		}
+		return read(a.proposeSSH(req))
 	case "grant_status":
 		a.pollRelayOnce()
 		requestID, _, err := argString(args, "request_id")
@@ -547,8 +603,10 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 		execGrants, execExpired := a.exec.list()
 		a.auditExecExpired(execExpired)
 		runningJobs := a.exec.runningJobs()
+		sshGrant := a.liveSSHGrant()
+		sshAvailable, sshUnavailableReason := a.sshAvailability()
 		mode := "R"
-		if n > 0 || len(execGrants) > 0 || runningJobs > 0 {
+		if n > 0 || len(execGrants) > 0 || runningJobs > 0 || sshGrant != nil {
 			mode = "R+grant"
 		}
 		a.approve.mu.Lock()
@@ -561,7 +619,9 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
 			"live_grants": n, "live_exec_grants": len(execGrants),
 			"running_exec_jobs": runningJobs, "pending_proposal": pending,
-			"approvers": approvers, "relay_configured": a.relay != nil,
+			"ssh_available": sshAvailable, "live_ssh_grant": sshGrant != nil,
+			"ssh_unavailable_reason": sshUnavailableReason,
+			"approvers":              approvers, "relay_configured": a.relay != nil,
 			"relay_intent_poll_seconds": a.cfg.RelayIntentPollSeconds,
 		}, nil)
 	case "system_info":
@@ -864,19 +924,37 @@ func (a *agent) serviceList(ctx context.Context, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	name, _, err := argString(args, "name")
+	if err != nil {
+		return nil, err
+	}
+	nameContains, _, err := argString(args, "name_contains")
+	if err != nil {
+		return nil, err
+	}
 	svcs, err := osServices(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if state != "" {
-		kept := svcs[:0]
-		for _, s := range svcs {
-			if strings.EqualFold(s.State, state) {
-				kept = append(kept, s)
-			}
+	// filters apply before the alphabetical cap, so a named
+	// service (sshd, tailscale) is reachable however far down
+	// the alphabet it sits.
+	kept := svcs[:0]
+	for _, s := range svcs {
+		if state != "" && !strings.EqualFold(s.State, state) {
+			continue
 		}
-		svcs = kept
+		if name != "" && !strings.EqualFold(s.Name, name) {
+			continue
+		}
+		if nameContains != "" &&
+			!strings.Contains(strings.ToLower(s.Name), strings.ToLower(nameContains)) &&
+			!strings.Contains(strings.ToLower(s.DisplayName), strings.ToLower(nameContains)) {
+			continue
+		}
+		kept = append(kept, s)
 	}
+	svcs = kept
 	sort.Slice(svcs, func(i, j int) bool { return strings.ToLower(svcs[i].Name) < strings.ToLower(svcs[j].Name) })
 	total := len(svcs)
 	if int64(len(svcs)) > limit {

@@ -46,7 +46,7 @@ import (
 //	intent list), 5s timeout, no redirects followed.
 //
 //	POST   {base}/local-agent/relay/v1/proposals
-//	       body: proposal view (kind grant|update|exec, request_id,
+//	       body: proposal view (kind grant|update|exec|ssh, request_id,
 //	       node_id, proposal, canonical_bytes, canonical_hash,
 //	       nonce_b64url, challenge_b64url, expires_at, approval_url,
 //	       rp_id, origin, path_normalization windows|posix — the
@@ -57,6 +57,12 @@ import (
 //	       zip_sha256, exe_sha256, changelog, rollback) for the page
 //	       card; proposal.kind inside the proposal object matches
 //	       the top-level kind (relay validates, absent = grant).
+//	       kind ssh (phase 3.5) carries the signed ssh
+//	       full-shell object under BOTH ssh and proposal
+//	       (proposal.kind = "ssh") plus flat summary fields (user,
+//	       cwd, public_key, fingerprint, ttl_seconds, reason,
+//	       grant_expires_at, full_shell, restrictions); a signed
+//	       ssh approval is kind approval carrying an ssh object.
 //	       kind exec (phase 3) carries the signed exec allowlist
 //	       object under BOTH exec and proposal (proposal.kind =
 //	       "exec") plus flat summary fields (cwd, entries,
@@ -117,6 +123,9 @@ import (
 //	       {"intents":[{intent_id, kind:"exec", request:{entries,
 //	       cwd, reason, max_job_seconds, max_concurrent,
 //	       ttl_seconds}, created_at, expires_at, status, run?}]}
+//	       kind "ssh" intents (phase 3.5) carry request
+//	       {public_key, cwd, reason, ttl_seconds} exactly and
+//	       claim/complete identically through proposeSSH.
 //	       (a bare json array of the same objects is also accepted).
 //	       FIFO by created_at. the agent claims at most one intent
 //	       per cycle and only when no proposal is pending — while a
@@ -595,6 +604,7 @@ type relayIntent struct {
 // completed refused rather than left dangling.
 type trackedIntent struct {
 	intentID          string
+	kind              string // exec | ssh
 	requestID         string
 	approvalURL       string
 	proposalExpiresAt time.Time
@@ -663,7 +673,7 @@ func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) boo
 	t.claimPending = false
 	r.agent.audit.append(auditEntry{
 		Event: "intent_claimed", Caller: "api-intent", Result: "ok",
-		Reason: "api exec intent claimed as pending proposal " + t.requestID,
+		Reason: "api " + t.kind + " intent claimed as pending proposal " + t.requestID,
 		Args: map[string]any{
 			"intent_id": t.intentID, "request_id": t.requestID,
 			"approval_url":        t.approvalURL,
@@ -697,7 +707,7 @@ func (r *relayClient) attemptIntentComplete(t *trackedIntent, note func(error)) 
 	}
 	r.agent.audit.append(auditEntry{
 		Event: "intent_completed", Caller: "api-intent", Result: "ok",
-		Reason: "api exec intent completed " + t.completionStatus + ": " + detail,
+		Reason: "api " + t.kind + " intent completed " + t.completionStatus + ": " + detail,
 		Args: map[string]any{
 			"intent_id": t.intentID, "request_id": t.requestID,
 			"status": t.completionStatus, "run_plan_present": t.runPresent,
@@ -892,6 +902,21 @@ func parseIntentRequest(raw json.RawMessage) (execRequest, bool, error) {
 	return req, runPresent, nil
 }
 
+// parseIntentSSHRequest strictly parses an ssh intent's request
+// ({public_key, cwd, reason, ttl_seconds} exactly; unknown fields
+// refuse, same decoder as ssh_propose). no run plan exists for
+// ssh: approval authorizes the key, sessions are the caller's.
+func parseIntentSSHRequest(raw json.RawMessage) (sshRequest, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return sshRequest{}, errors.New("intent request is missing")
+	}
+	req, err := parseSSHRequestJSON(raw)
+	if err != nil {
+		return sshRequest{}, fmt.Errorf("intent request invalid: %w", err)
+	}
+	return req, nil
+}
+
 func validIntentID(id string) bool {
 	if id == "" || len(id) > 256 {
 		return false
@@ -997,9 +1022,10 @@ func (r *relayClient) processIntents(note func(error)) {
 			scannedAll = false
 			goto prune
 		}
-		if strings.TrimSpace(intent.Kind) != "exec" {
+		intentKind := strings.TrimSpace(intent.Kind)
+		if intentKind != "exec" && intentKind != "ssh" {
 			t := r.trackIntent(intent.IntentID)
-			detail := fmt.Sprintf("unsupported intent kind %q; only exec intents are picked up", intent.Kind)
+			detail := fmt.Sprintf("unsupported intent kind %q; only exec and ssh intents are picked up", intent.Kind)
 			r.agent.audit.append(auditEntry{
 				Event: "intent_refused", Caller: "api-intent", Result: "refused",
 				Reason: detail, Args: map[string]any{"intent_id": intent.IntentID, "kind": intent.Kind},
@@ -1030,20 +1056,43 @@ func (r *relayClient) processIntents(note func(error)) {
 			terminal++
 			continue
 		}
-		req, runInRequest, err := parseIntentRequest(intent.Request)
-		runPresent := runInRequest || rawRunPresent(intent.Run)
-		if err != nil {
-			t := r.trackIntent(intent.IntentID)
-			t.runPresent = runPresent
-			r.agent.audit.append(auditEntry{
-				Event: "intent_refused", Caller: "api-intent", Result: "refused",
-				Reason: err.Error(), Args: map[string]any{"intent_id": intent.IntentID},
-			})
-			r.completeIntent(t, "refused", err.Error(), note)
-			terminal++
-			continue
+		var view map[string]any
+		var err error
+		runPresent := rawRunPresent(intent.Run)
+		if intentKind == "ssh" {
+			var req sshRequest
+			req, err = parseIntentSSHRequest(intent.Request)
+			if err != nil {
+				t := r.trackIntent(intent.IntentID)
+				t.kind = intentKind
+				r.agent.audit.append(auditEntry{
+					Event: "intent_refused", Caller: "api-intent", Result: "refused",
+					Reason: err.Error(), Args: map[string]any{"intent_id": intent.IntentID, "kind": intentKind},
+				})
+				r.completeIntent(t, "refused", err.Error(), note)
+				terminal++
+				continue
+			}
+			view, err = r.agent.proposeSSHOrigin(req, intent.IntentID)
+		} else {
+			var req execRequest
+			var runInRequest bool
+			req, runInRequest, err = parseIntentRequest(intent.Request)
+			runPresent = runInRequest || runPresent
+			if err != nil {
+				t := r.trackIntent(intent.IntentID)
+				t.kind = intentKind
+				t.runPresent = runPresent
+				r.agent.audit.append(auditEntry{
+					Event: "intent_refused", Caller: "api-intent", Result: "refused",
+					Reason: err.Error(), Args: map[string]any{"intent_id": intent.IntentID},
+				})
+				r.completeIntent(t, "refused", err.Error(), note)
+				terminal++
+				continue
+			}
+			view, err = r.agent.proposeExecOrigin(req, intent.IntentID)
 		}
-		view, err := r.agent.proposeExecOrigin(req, intent.IntentID)
 		if err != nil {
 			var attempt *proposalAttemptError
 			if errors.As(err, &attempt) && attempt.transient {
@@ -1051,6 +1100,7 @@ func (r *relayClient) processIntents(note func(error)) {
 				// approvers/audit trouble: leave queued, audit
 				// once per reason, stop at the FIFO head.
 				t := r.trackIntent(intent.IntentID)
+				t.kind = intentKind
 				t.runPresent = runPresent
 				if t.deferredReason != err.Error() {
 					t.deferredReason = err.Error()
@@ -1065,6 +1115,7 @@ func (r *relayClient) processIntents(note func(error)) {
 			}
 			// hard caps / validation: permanently refused.
 			t := r.trackIntent(intent.IntentID)
+			t.kind = intentKind
 			t.runPresent = runPresent
 			r.completeIntent(t, "refused", err.Error(), note)
 			terminal++
@@ -1074,6 +1125,7 @@ func (r *relayClient) processIntents(note func(error)) {
 		// a failed claim/completion retries against this exact
 		// proposal and never creates a second one.
 		t := r.trackIntent(intent.IntentID)
+		t.kind = intentKind
 		t.requestID, _ = view["request_id"].(string)
 		t.approvalURL, _ = view["approval_url"].(string)
 		if expires, ok := view["expires_at"].(string); ok {

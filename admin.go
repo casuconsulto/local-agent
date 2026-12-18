@@ -56,6 +56,7 @@ type adminResponse struct {
 	Grants     []*grant          `json:"grants,omitempty"`
 	ExecGrant  *execGrant        `json:"exec_grant,omitempty"`
 	ExecGrants []*execGrant      `json:"exec_grants,omitempty"`
+	SSHGrant   *sshGrant         `json:"ssh_grant,omitempty"`
 	Revoked    []string          `json:"revoked,omitempty"`
 	Enrollment *enrollmentInfo   `json:"enrollment,omitempty"`
 	Approvers  []approverSummary `json:"approvers,omitempty"`
@@ -221,7 +222,7 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 		if execActive == nil {
 			execActive = []*execGrant{}
 		}
-		return adminResponse{OK: true, Grants: active, ExecGrants: execActive}
+		return adminResponse{OK: true, Grants: active, ExecGrants: execActive, SSHGrant: a.liveSSHGrant()}
 	case "revoke":
 		revoked, expired := a.grants.revoke(req.ID)
 		a.auditExpired(expired)
@@ -239,6 +240,17 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 		execRevoked, execExpired := a.exec.revoke(req.ID)
 		a.auditExecExpired(execExpired)
 		if execRevoked == nil {
+			// phase 3.5: the id may name the live ssh grant;
+			// revoking it removes the key line and kills sessions.
+			if live := a.liveSSHGrant(); live != nil && live.ID == req.ID {
+				ended, _, err := a.endSSHGrant("revoked", "oz-local-cli", "local revoke")
+				if ended != nil {
+					if err != nil {
+						return adminResponse{Error: fmt.Sprintf("ssh grant %s ended with partial failure: %v", ended.ID, err)}
+					}
+					return adminResponse{OK: true, Revoked: []string{ended.ID}}
+				}
+			}
 			return adminResponse{Error: fmt.Sprintf("no live grant %q", req.ID)}
 		}
 		killed := a.killExecJobsForGrant(execRevoked.ID, "oz-local-cli")
@@ -265,12 +277,19 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 			execIDs = append(execIDs, g.ID)
 		}
 		killed := a.killAllExecJobs("revoke_all", "oz-local-cli")
+		sshRevoked, _, _ := a.endSSHGrant("revoked", "oz-local-cli", "local revoke-all")
+		sshRevokedID := ""
+		if sshRevoked != nil {
+			sshRevokedID = sshRevoked.ID
+			execIDs = append(execIDs, sshRevokedID)
+		}
 		a.audit.append(auditEntry{
 			Event: "grant_revoke_all", Caller: "oz-local-cli", Result: "ok",
 			Args: map[string]any{
 				"revoked":          strings.Join(ids, ","),
 				"revoked_exec":     strings.Join(execIDs, ","),
 				"killed_exec_jobs": strings.Join(killed, ","),
+				"revoked_ssh":      sshRevokedID,
 			},
 		})
 		return adminResponse{OK: true, Revoked: append(ids, execIDs...)}

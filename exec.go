@@ -898,7 +898,7 @@ func (a *agent) applySignedExecLocked(msg signedMessage, p *pendingProposal, ap 
 	if msg.Exec == nil {
 		return burn("refused", errors.New("signed exec approval carries no exec object"))
 	}
-	if msg.Proposal != nil || msg.Update != nil {
+	if msg.Proposal != nil || msg.Update != nil || msg.SSH != nil {
 		return burn("refused", errors.New("signed exec approval also carries a grant/update object; ambiguous kinds refuse"))
 	}
 	signed := msg.Exec

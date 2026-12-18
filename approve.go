@@ -216,10 +216,11 @@ func saveApprovers(path string, approvers []*approver) error {
 
 type pendingProposal struct {
 	requestID string
-	kind      string // "grant" | "update" | "exec" (phase 3): one pending slot across kinds
+	kind      string // "grant" | "update" | "exec" | "ssh" (phase 3.5): one pending slot across kinds
 	grant     *grant // provisional: issued only if oz signs this scope (or a narrowing)
 	update    *updateProposal
 	exec      *execGrant
+	ssh       *sshGrant
 	nonce     []byte
 	expiresAt time.Time
 	// intentID is set when this proposal originated as an api exec
@@ -239,6 +240,8 @@ func (p *pendingProposal) canonicalBytes() []byte {
 		return p.update.canonicalBytes()
 	case "exec":
 		return p.exec.canonicalBytes()
+	case "ssh":
+		return p.ssh.canonicalBytes()
 	}
 	return p.grant.canonicalBytes()
 }
@@ -254,6 +257,8 @@ func (p *pendingProposal) summary() string {
 		return p.update.summary()
 	case "exec":
 		return p.exec.summary()
+	case "ssh":
+		return p.ssh.summary()
 	}
 	return p.grant.Reason
 }
@@ -268,7 +273,7 @@ func (p *pendingProposal) version() string {
 type proposalOutcome struct {
 	requestID     string
 	status        string // approved | denied | expired | refused | revoked | update_failed
-	kind          string // grant | update | exec
+	kind          string // grant | update | exec | ssh
 	version       string // update only
 	detail        string // outcome detail: refusal reason, grant id, update apply state
 	denialText    string
@@ -463,7 +468,7 @@ func (a *agent) proposeGateLocked(now time.Time) error {
 		return fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr)
 	}
 	if s.pending != nil {
-		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant, update, and exec",
+		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant, update, exec, and ssh",
 			s.pending.kind, s.pending.requestID, s.pending.expiresAt.UTC().Format(time.RFC3339))
 	}
 	if now.Before(s.cooldownUntil) {
@@ -546,6 +551,9 @@ func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
 	if p.kind == "exec" {
 		return a.execProposalViewLocked(p)
 	}
+	if p.kind == "ssh" {
+		return a.sshProposalViewLocked(p)
+	}
 	canonical := p.grant.canonicalBytes()
 	return map[string]any{
 		"status":             "pending",
@@ -593,6 +601,13 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 			out["grant_id"] = s.pending.exec.ID
 			out["cwd"] = s.pending.exec.Cwd
 			out["grant_expires_at"] = s.pending.exec.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if s.pending.kind == "ssh" {
+			out["grant_id"] = s.pending.ssh.ID
+			out["cwd"] = s.pending.ssh.Cwd
+			out["user"] = s.pending.ssh.User
+			out["fingerprint"] = s.pending.ssh.fingerprint()
+			out["grant_expires_at"] = s.pending.ssh.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 		if s.pending.intentID != "" {
 			out["intent_id"] = s.pending.intentID
@@ -661,6 +676,7 @@ type signedMessage struct {
 	Proposal      *grant          `json:"proposal,omitempty"`    // approval: the signed scope
 	Update        *updateProposal `json:"update,omitempty"`      // update: the signed release
 	Exec          *execGrant      `json:"exec,omitempty"`        // exec approval: the signed allowlist
+	SSH           *sshGrant       `json:"ssh,omitempty"`         // ssh approval: the signed full-shell scope (phase 3.5)
 	DenialText    string          `json:"denial_text,omitempty"` // denial: oz's optional text
 	IssuedAt      string          `json:"issued_at,omitempty"`   // revoke_all
 	Nonce         string          `json:"nonce,omitempty"`       // revoke_all, base64url 128-bit
@@ -798,20 +814,25 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	// request, and issues/downloads/runs nothing.
 	switch msg.Kind {
 	case "denial":
-		if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil {
+		if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil || msg.SSH != nil {
 			return burn("refused", errors.New("denial also carries an approval object; ambiguous kinds refuse"))
 		}
 		return a.applyDenialLocked(msg, p, ap, source, now, burn)
 	case "approval":
 		objects := 0
-		for _, present := range []bool{msg.Proposal != nil, msg.Update != nil, msg.Exec != nil} {
+		for _, present := range []bool{msg.Proposal != nil, msg.Update != nil, msg.Exec != nil, msg.SSH != nil} {
 			if present {
 				objects++
 			}
 		}
 		switch {
 		case objects > 1:
-			return burn("refused", errors.New("approval carries more than one of grant proposal / update / exec objects; ambiguous kinds refuse"))
+			return burn("refused", errors.New("approval carries more than one of grant proposal / update / exec / ssh objects; ambiguous kinds refuse"))
+		case msg.SSH != nil:
+			if p.kind != "ssh" {
+				return burn("refused", fmt.Errorf("signed ssh approval cannot answer a %s proposal; nothing issued, no key authorized", p.kind))
+			}
+			return a.applySignedSSHLocked(msg, p, ap, source, now, burn)
 		case msg.Exec != nil:
 			if p.kind != "exec" {
 				return burn("refused", fmt.Errorf("signed exec approval cannot answer a %s proposal; nothing issued, nothing started", p.kind))
@@ -828,7 +849,7 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 			}
 			return a.applyApprovalLocked(msg, p, ap, source, now, burn)
 		default:
-			return burn("refused", errors.New("approval carries no grant proposal, update, or exec object"))
+			return burn("refused", errors.New("approval carries no grant proposal, update, exec, or ssh object"))
 		}
 	}
 	return burn("refused", fmt.Errorf("unknown proposal answer kind %q", msg.Kind))
@@ -968,8 +989,8 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	if msg.Proposal == nil {
 		return burn("refused", errors.New("approval carries no signed proposal scope"))
 	}
-	if msg.Update != nil || msg.Exec != nil {
-		return burn("refused", errors.New("grant approval also carries an update/exec object; ambiguous kinds refuse"))
+	if msg.Update != nil || msg.Exec != nil || msg.SSH != nil {
+		return burn("refused", errors.New("grant approval also carries an update/exec/ssh object; ambiguous kinds refuse"))
 	}
 	signed := msg.Proposal
 	if violations := subsetViolations(signed, p.grant, now); len(violations) > 0 {
@@ -1111,6 +1132,14 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 		execIDs = append(execIDs, g.ID)
 	}
 	killedJobs := a.killAllExecJobs("revoke_all", "oz-phone-passkey")
+	// phase 3.5: revoke-all also ends the live ssh grant (key
+	// line removed, sessions killed); a revoke that left a full
+	// shell authorized would not be a revoke.
+	sshRevoked, _, _ := a.endSSHGrant("revoked", "oz-phone-passkey", "signed revoke-all from phone")
+	sshRevokedID := ""
+	if sshRevoked != nil {
+		sshRevokedID = sshRevoked.ID
+	}
 	cancelled := ""
 	if s.pending != nil {
 		cancelled = s.pending.requestID
@@ -1127,10 +1156,11 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 		Args: map[string]any{
 			"source": source, "key_name": ap.Name, "revoked": strings.Join(ids, ","),
 			"revoked_exec": strings.Join(execIDs, ","), "killed_exec_jobs": strings.Join(killedJobs, ","),
+			"revoked_ssh":       sshRevokedID,
 			"cancelled_request": cancelled, "assertion_hash": assertionHash(*msg.Assertion),
 		},
 	})
-	return map[string]any{"status": "revoked_all", "revoked": ids, "revoked_exec": execIDs, "killed_exec_jobs": killedJobs, "cancelled_request": cancelled, "key_name": ap.Name}, nil
+	return map[string]any{"status": "revoked_all", "revoked": ids, "revoked_exec": execIDs, "killed_exec_jobs": killedJobs, "revoked_ssh": sshRevokedID, "cancelled_request": cancelled, "key_name": ap.Name}, nil
 }
 
 // --- enrollment ceremony ---

@@ -114,15 +114,15 @@ func TestToolsListHasZeroWriteTools(t *testing.T) {
 	}
 	tools := resp["result"].(map[string]any)["tools"].([]any)
 	// R mode: 9 reads + grant_propose/grant_status/update_propose/
-	// exec_propose (phases 2b/2b.2/3; a proposal exposes and
-	// issues nothing).
+	// exec_propose/ssh_propose (phases 2b/2b.2/3/3.5; a proposal
+	// exposes and issues nothing).
 	// zero write tools.
 	want := map[string]bool{
 		"health": true, "system_info": true, "disk_usage": true,
 		"dir_list": true, "file_read": true, "file_stat": true,
 		"process_list": true, "service_list": true, "diagnose": true,
 		"grant_propose": true, "grant_status": true, "update_propose": true,
-		"exec_propose": true,
+		"exec_propose": true, "ssh_propose": true,
 	}
 	if len(tools) != len(want) {
 		t.Fatalf("tools/list has %d tools, want %d", len(tools), len(want))
@@ -133,7 +133,7 @@ func TestToolsListHasZeroWriteTools(t *testing.T) {
 			t.Fatalf("unexpected tool exposed in R mode: %s", name)
 		}
 	}
-	for _, banned := range []string{"file_create", "dir_create", "file_write", "file_move", "file_copy", "file_delete", "dir_delete", "exec", "exec_start", "exec_status", "exec_output", "exec_kill", "grant"} {
+	for _, banned := range []string{"file_create", "dir_create", "file_write", "file_move", "file_copy", "file_delete", "dir_delete", "exec", "exec_start", "exec_status", "exec_output", "exec_kill", "grant", "ssh", "ssh_revoke"} {
 		result := rig.callTool(t, banned, map[string]any{})
 		if result["isError"] != true {
 			t.Fatalf("calling unexposed tool %s did not refuse: %v", banned, result)

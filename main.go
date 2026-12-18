@@ -82,6 +82,7 @@ usage:
   local-agent token generate [--config path] [--allow-root path]... [--port n] [--node name] [--profile-root path]
   local-agent token rotate [--config path]
   local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url]
+                    [--ssh-user user] [--ssh-managed-dir path] [--ssh-sshd-path path]
   local-agent approve enroll --name <key-name> [--config path]
   local-agent approve list [--config path]
   local-agent approve revoke [--config path] <key-name>
@@ -163,6 +164,9 @@ func cmdServe(args []string) error {
 	// relay_intent_poll_seconds while the relay is configured.
 	stopAmbient := a.startRelayAmbient()
 	defer stopAmbient()
+	// phase 3.5: ssh expiry sweeper + session-log poller.
+	stopSSH := a.startSSHSweeper()
+	defer stopSSH()
 	return runServer(srv, ln)
 }
 
@@ -458,7 +462,7 @@ func cmdGrants(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(resp.Grants) == 0 && len(resp.ExecGrants) == 0 {
+	if len(resp.Grants) == 0 && len(resp.ExecGrants) == 0 && resp.SSHGrant == nil {
 		fmt.Println("no live grants; agent is in R mode")
 		return nil
 	}
@@ -467,6 +471,11 @@ func cmdGrants(args []string) error {
 			g.ID, strings.Join(g.Verbs, ""),
 			g.ExpiresAt.Local().Format("15:04:05"),
 			strings.Join(g.Paths, ","), g.Reason)
+	}
+	if resp.SSHGrant != nil {
+		g := resp.SSHGrant
+		fmt.Printf("%s  ssh  expires=%s  user=%s  cwd=%s  fingerprint=%s  reason=%q\n",
+			g.ID, g.ExpiresAt.Local().Format("15:04:05"), g.User, g.Cwd, g.fingerprint(), g.Reason)
 	}
 	for _, g := range resp.ExecGrants {
 		progs := make([]string, len(g.Entries))
@@ -515,12 +524,15 @@ func cmdRevoke(args []string, all bool) error {
 // approvers.json (the pinned passkey store beside the config).
 func cmdConfig(args []string) error {
 	if len(args) < 1 || args[0] != "ensure" {
-		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url]")
+		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url] [--ssh-user user] [--ssh-managed-dir path] [--ssh-sshd-path path]")
 	}
 	fs := flag.NewFlagSet("config ensure", flag.ContinueOnError)
 	configPath := fs.String("config", defaultConfigPath(), "config file path")
 	profileRoot := fs.String("profile-root", "", "oz's user profile to record")
 	relayBaseURL := fs.String("relay-base-url", "", "phone-approval relay base url to record")
+	sshUser := fs.String("ssh-user", "", "ssh login phase 3.5 grants authorize keys for (installer-recorded)")
+	sshManagedDir := fs.String("ssh-managed-dir", "", "managed authorized_keys dir (default <config dir>/ssh)")
+	sshSSHDPath := fs.String("ssh-sshd-path", "", "sshd binary path for the ssh availability check")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -535,6 +547,18 @@ func cmdConfig(args []string) error {
 	}
 	if *relayBaseURL != "" && cfg.RelayBaseURL != *relayBaseURL {
 		cfg.RelayBaseURL = *relayBaseURL
+		changed = true
+	}
+	if *sshUser != "" && cfg.SSHUser != *sshUser {
+		cfg.SSHUser = *sshUser
+		changed = true
+	}
+	if *sshManagedDir != "" && cfg.SSHManagedDir != *sshManagedDir {
+		cfg.SSHManagedDir = *sshManagedDir
+		changed = true
+	}
+	if *sshSSHDPath != "" && cfg.SSHDPath != *sshSSHDPath {
+		cfg.SSHDPath = *sshSSHDPath
 		changed = true
 	}
 	generatedRelayKey := ""
@@ -559,6 +583,9 @@ func cmdConfig(args []string) error {
 		fmt.Println("config already current; nothing changed")
 	}
 	fmt.Printf("relay base url: %s\n", cfg.RelayBaseURL)
+	if cfg.SSHUser != "" {
+		fmt.Printf("ssh user: %s (managed authorized_keys: %s)\n", cfg.SSHUser, filepath.Join(cfg.SSHManagedDir, "authorized_keys"))
+	}
 	if generatedRelayKey != "" {
 		fmt.Printf("relay key generated (shown once; configure the relay server with it, it is a mailbox credential, not an approval credential):\n%s\n", generatedRelayKey)
 	}

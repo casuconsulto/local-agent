@@ -290,9 +290,9 @@ func TestExecJobLifecycle(t *testing.T) {
 	t.Setenv("EXEC_TEST_MARKER", "marker-yes")
 	t.Setenv("EXEC_TEST_SECRET", "should-not-leak")
 
-	// R mode: 13 tools, exec_propose present, job tools absent and refusing.
+	// R mode: 14 tools, exec_propose + ssh_propose present, job tools absent and refusing.
 	names := rig.toolNames(t)
-	if len(names) != 13 || !names["exec_propose"] || names["exec_start"] || names["exec_status"] {
+	if len(names) != 14 || !names["exec_propose"] || names["exec_start"] || names["exec_status"] {
 		t.Fatalf("R tool list: %v", names)
 	}
 	if _, _, err := rig.agent.callTool(context.Background(), "exec_start", map[string]any{
@@ -303,7 +303,7 @@ func TestExecJobLifecycle(t *testing.T) {
 
 	grant := issueExecLocal(t, rig, probeRequest(rig, script))
 	names = rig.toolNames(t)
-	if len(names) != 17 || !names["exec_start"] || !names["exec_status"] || !names["exec_output"] || !names["exec_kill"] {
+	if len(names) != 18 || !names["exec_start"] || !names["exec_status"] || !names["exec_output"] || !names["exec_kill"] {
 		t.Fatalf("tool list under exec grant: %v", names)
 	}
 	if names["file_delete"] || names["file_write"] {
@@ -477,7 +477,7 @@ func TestExecKillAndRevoke(t *testing.T) {
 	if view := waitJob(t, rig, j2["job_id"].(string), 15*time.Second); view["state"] != "killed" || view["kill_reason"] != "revoke" {
 		t.Fatalf("revoke-killed view: %v", view)
 	}
-	if names := rig.toolNames(t); len(names) != 13 || names["exec_start"] {
+	if names := rig.toolNames(t); len(names) != 14 || names["exec_start"] {
 		t.Fatalf("tools after revoke: %v", names)
 	}
 
@@ -531,7 +531,7 @@ func TestExecGrantExpiryJobSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitJob(t, rig, j["job_id"].(string), 15*time.Second)
-	if names := rig.toolNames(t); len(names) != 13 || names["exec_status"] {
+	if names := rig.toolNames(t); len(names) != 14 || names["exec_status"] {
 		t.Fatalf("tools after job ended past expiry: %v", names)
 	}
 }
@@ -568,7 +568,7 @@ func TestExecProposalSignedApproval(t *testing.T) {
 		t.Fatalf("exec proposal view: %v", view)
 	}
 	// proposal alone exposes no job tools; one pending across kinds.
-	if names := rig.toolNames(t); len(names) != 13 || names["exec_start"] {
+	if names := rig.toolNames(t); len(names) != 14 || names["exec_start"] {
 		t.Fatalf("proposal exposed tools: %v", names)
 	}
 	if _, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"}); err == nil {

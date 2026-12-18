@@ -43,17 +43,19 @@ var writeToolVerbs = map[string]string{
 }
 
 // always-exposed non-write tools: the 9 reads plus grant_propose/
-// grant_status (phase 2b), update_propose (phase 2b.2), and
-// exec_propose (phase 3); a proposal exposes and issues nothing.
-// 13 tools in R mode. the exec job tools (exec_start/status/output/
-// kill) are NOT here: they appear only under a live exec grant (or,
-// for status/output/kill, while a job is still running past expiry).
+// grant_status (phase 2b), update_propose (phase 2b.2),
+// exec_propose (phase 3), and ssh_propose (phase 3.5); a proposal
+// exposes and issues nothing. 14 tools in R mode. the exec job
+// tools (exec_start/status/output/kill) are NOT here: they appear
+// only under a live exec grant (or, for status/output/kill, while
+// a job is still running past expiry). ssh_revoke is not here
+// either: only while an ssh grant is live.
 var readToolNames = map[string]bool{
 	"health": true, "system_info": true, "disk_usage": true,
 	"dir_list": true, "file_read": true, "file_stat": true,
 	"process_list": true, "service_list": true, "diagnose": true,
 	"grant_propose": true, "grant_status": true, "update_propose": true,
-	"exec_propose": true,
+	"exec_propose": true, "ssh_propose": true,
 }
 
 // grant is one issued write exposure. paths are canonical filesystem

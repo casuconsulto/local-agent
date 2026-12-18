@@ -141,16 +141,23 @@ func osProcesses(ctx context.Context) ([]processInfo, error) {
 	return procs, nil
 }
 
+// osServices reads Win32_Service (name, display, state, and
+// StartMode, which Get-Service does not reliably carry on
+// powershell 5.1) plus the registry DelayedAutostart flag, so
+// start_type distinguishes automatic from automatic (delayed).
+// fixed script; no caller input reaches it.
 func osServices(ctx context.Context) ([]serviceInfo, error) {
 	out, err := powershell(ctx,
-		`Get-Service | Select-Object @{n='name';e={$_.Name}},@{n='display';e={$_.DisplayName}},@{n='state';e={$_.Status.ToString()}} | ConvertTo-Json -Compress`)
+		`Get-CimInstance Win32_Service | Select-Object @{n='name';e={$_.Name}},@{n='display';e={$_.DisplayName}},@{n='state';e={$_.State}},@{n='start_mode';e={$_.StartMode}},@{n='delayed';e={[bool](Get-ItemProperty -Path ("HKLM:\SYSTEM\CurrentControlSet\Services\" + $_.Name) -Name DelayedAutostart -ErrorAction SilentlyContinue).DelayedAutostart}} | ConvertTo-Json -Compress`)
 	if err != nil {
 		return nil, err
 	}
 	type svc struct {
-		Name    string `json:"name"`
-		Display string `json:"display"`
-		State   string `json:"state"`
+		Name      string `json:"name"`
+		Display   string `json:"display"`
+		State     string `json:"state"`
+		StartMode string `json:"start_mode"`
+		Delayed   bool   `json:"delayed"`
 	}
 	raw, err := psJSON[svc](out)
 	if err != nil {
@@ -158,9 +165,35 @@ func osServices(ctx context.Context) ([]serviceInfo, error) {
 	}
 	svcs := make([]serviceInfo, 0, len(raw))
 	for _, s := range raw {
-		svcs = append(svcs, serviceInfo{Name: s.Name, DisplayName: s.Display, State: s.State})
+		svcs = append(svcs, serviceInfo{
+			Name: s.Name, DisplayName: s.Display, State: s.State,
+			StartType: windowsStartType(s.StartMode, s.Delayed),
+		})
 	}
 	return svcs, nil
+}
+
+// windowsStartType normalizes Win32_Service StartMode values.
+func windowsStartType(startMode string, delayed bool) string {
+	switch strings.ToLower(startMode) {
+	case "auto":
+		if delayed {
+			return "automatic (delayed)"
+		}
+		return "automatic"
+	case "manual":
+		return "manual"
+	case "disabled":
+		return "disabled"
+	case "boot":
+		return "boot"
+	case "system":
+		return "system"
+	case "":
+		return ""
+	default:
+		return strings.ToLower(startMode)
+	}
 }
 
 func osListeningPorts(ctx context.Context) ([]portInfo, error) {

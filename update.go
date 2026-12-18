@@ -426,7 +426,7 @@ func (a *agent) applySignedUpdateLocked(msg signedMessage, p *pendingProposal, a
 	if msg.Update == nil {
 		return burn("refused", errors.New("signed update carries no update object"))
 	}
-	if msg.Proposal != nil || msg.Exec != nil {
+	if msg.Proposal != nil || msg.Exec != nil || msg.SSH != nil {
 		return burn("refused", errors.New("signed update also carries a grant/exec object; ambiguous kinds refuse"))
 	}
 	signed := msg.Update

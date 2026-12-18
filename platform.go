@@ -34,6 +34,13 @@ type serviceInfo struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name,omitempty"`
 	State       string `json:"state"`
+	// StartType is the autostart mode, so local-agent/sshd/
+	// tailscale autostart is verifiable through reads: windows
+	// automatic | automatic (delayed) | manual | disabled |
+	// boot | system (Win32_Service StartMode + the registry
+	// DelayedAutostart flag); linux enabled | disabled | static
+	// | masked | ... (systemctl list-unit-files state).
+	StartType string `json:"start_type,omitempty"`
 }
 
 type portInfo struct {

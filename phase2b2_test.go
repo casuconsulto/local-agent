@@ -221,7 +221,7 @@ func TestUpdateProposalLifecycle(t *testing.T) {
 		structured["version"] != testNextVersion || structured["current_version"] != testCurrentVersion {
 		t.Fatalf("update proposal view: %v", structured)
 	}
-	if names := rig.toolNames(t); len(names) != 13 || !names["update_propose"] || names["file_delete"] {
+	if names := rig.toolNames(t); len(names) != 14 || !names["update_propose"] || names["file_delete"] {
 		t.Fatalf("tool list with update pending: %v", names)
 	}
 	// one pending across kinds: a grant proposal refuses now.

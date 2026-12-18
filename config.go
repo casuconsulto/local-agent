@@ -57,6 +57,17 @@ type config struct {
 	// and the agent pulls them, instead of an inbound MCP caller
 	// pushing exec_propose at the laptop.
 	RelayIntentPollSeconds int64 `json:"relay_intent_poll_seconds,omitempty"`
+	// SSHUser is the ssh login a phase 3.5 ssh grant authorizes
+	// keys for, recorded by the installer (config ensure
+	// --ssh-user). empty = ssh unavailable; proposals refuse.
+	// SSHManagedDir holds the managed authorized_keys file the
+	// agent writes grant lines to (default <config dir>/ssh,
+	// installer-created with the sshd Match block). SSHDPath is
+	// the installer-recorded sshd binary location for the
+	// availability check; empty = platform default locations.
+	SSHUser       string `json:"ssh_user,omitempty"`
+	SSHManagedDir string `json:"ssh_managed_dir,omitempty"`
+	SSHDPath      string `json:"ssh_sshd_path,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
@@ -109,6 +120,9 @@ func (c *config) applyDefaults() {
 	if c.RelayIntentPollSeconds == 0 {
 		c.RelayIntentPollSeconds = 15
 	}
+	if c.SSHManagedDir == "" && c.configDir != "" {
+		c.SSHManagedDir = filepath.Join(c.configDir, "ssh")
+	}
 	if c.NodeName == "" {
 		if h, err := os.Hostname(); err == nil {
 			c.NodeName = h
@@ -156,6 +170,15 @@ func (c *config) validate() error {
 	}
 	if c.RelayIntentPollSeconds < 1 || c.RelayIntentPollSeconds > 3600 {
 		return errors.New("relay_intent_poll_seconds out of range (1..3600)")
+	}
+	if c.SSHUser != "" && !validSSHUser(c.SSHUser) {
+		return fmt.Errorf("ssh_user %q is not a valid login name", c.SSHUser)
+	}
+	if c.SSHManagedDir != "" && !filepath.IsAbs(expandPath(c.SSHManagedDir)) {
+		return fmt.Errorf("ssh_managed_dir %q is not absolute", c.SSHManagedDir)
+	}
+	if c.SSHDPath != "" && !filepath.IsAbs(expandPath(c.SSHDPath)) {
+		return fmt.Errorf("ssh_sshd_path %q is not absolute", c.SSHDPath)
 	}
 	for _, r := range c.AllowRoots {
 		if !filepath.IsAbs(expandPath(r)) {
