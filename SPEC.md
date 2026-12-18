@@ -1087,9 +1087,10 @@ bounds the blast radius of a coerced or fat-fingered approval to
   an exact grant scope for oz to approve, narrow, or deny by passkey
   signature; poll its status. always exposed, not write tools, expose
   and issue nothing by themselves (section 4). `grant_status` is the
-  unified status tool: it reports grant, update, and exec proposals
+  unified status tool: it reports grant, update, exec, and ssh proposals
   alike by request id (the result carries `kind`). R was 12 tools
-  from phase 2b.2, 13 from phase 3 (`exec_propose`).
+  from phase 2b.2, 13 from phase 3 (`exec_propose`), 14 from
+  phase 3.5 (`ssh_propose`).
 - `update_propose` — phase 2b.2 signed self-update: propose an exact
   release (version, github release url, zip + exe sha256, changelog,
   optional rollback flag) for oz to approve or deny by passkey
@@ -1219,6 +1220,104 @@ filesystem or network confinement in v1. oz approves a program
 plus exact argv, trusting that program; the gate makes the trust
 explicit, narrow, mortal, and audited, it does not make an
 untrusted program safe.
+
+### ssh — temporary full shell (phase 3.5, oz ruling Dec 18, 2026)
+
+the third rung. three rungs, preferential order for lenovo tasks
+(oz Dec 18, 2026): file tools for simple work, exec allowlist for
+repeatable work, ssh for sequential/multi-step work where the next
+command depends on the last one's output. ssh is its own proposal
+kind (`kind:"ssh"`, signed approval carries an `ssh` object; kind
+confusion with grants/updates/exec refuses both ways).
+
+honest scope, stated on the card in a red banner: **this is a full
+user shell as oz.** no command parsing, no argv allowlist, no
+filesystem confinement — scoping is ttl + purpose + audit + key
+expiry, nothing else. anyone holding the temporary private key
+during the window has oz's shell over the tailnet. oz approves
+that, explicitly, per grant, or it does not happen.
+
+grant shape (canonical bytes fixture-pinned, every field explicit,
+alphabetical keys like exec): `action:"ssh"`, `cwd` (one existing
+directory inside the allow roots, same caps as exec cwd; the
+requested starting directory shown on the card — sshd cannot force
+an initial cwd without a forced-command wrapper that would break
+non-interactive commands and scp/sftp, so cwd is declared intent
+audited with the grant, not enforced; the card says so),
+`expires_at`, `id`, `issued_at`, `issued_by`, `node_id`,
+`public_key` (one ed25519 public key, `ssh-ed25519 <base64>` form,
+no comment), `reason` (the purpose, shown on the card),
+`ttl_seconds`, `user` (the ssh login, from config, installer-
+recorded). the key fingerprint (sha256, openssh form) is derived,
+shown on the card, and cross-checked page-side and agent-side; it
+is not a separate signed field because it is a pure function of
+`public_key`.
+
+key lifecycle:
+
+- the caller generates an ephemeral ed25519 keypair per grant and
+  proposes only the public key. the private key never transits
+  the relay, the page, or the agent; it lives with the caller and
+  is deleted at grant end. a standing key is never authorized by
+  this mechanism — that is phase-0 break-glass, separate.
+- on signed approval the agent appends one line to its managed
+  authorized-keys file (`<config dir>/ssh/authorized_keys`, acl:
+  service modify, oz read): options
+  `expiry-time="<yyyymmddhhmmss>",from="100.64.0.0/10",no-agent-forwarding,no-port-forwarding,no-X11-forwarding`
+  plus the public key and a comment carrying the grant id. tailnet
+  source restriction and forwarding bans are transport hygiene,
+  not shell confinement, and the card lists them. `expiry-time`
+  makes sshd itself refuse the key after the window even if the
+  agent is down.
+- sshd integration is installer-owned, one-time elevated: a marked
+  block in sshd_config `Match User <user>` adding the managed file
+  as a second `AuthorizedKeysFile` (oz's own authorized_keys stays
+  untouched and authoritative for break-glass), sshd service
+  autostart verified. if sshd or the managed file is absent,
+  `health` reports ssh unavailable and proposals refuse — the
+  agent never edits sshd_config at runtime and never writes oz's
+  own authorized_keys.
+- expiry: agent sweeper removes the grant's line at `expires_at`
+  and kills live sessions (below). agent restart does not extend
+  anything: grants are memory-only like all grants, and on startup
+  the agent removes every line in the managed file (it owns the
+  file; a line surviving restart would be a grant nobody approved
+  in this boot). `expiry-time` bounds the damage if removal fails.
+- revoke: `ssh_revoke` (confirm + reason) lets the caller end its
+  own grant early without a passkey — narrowing never needs
+  signing. signed revoke-all and local revoke-all also kill ssh
+  grants. revoke removes the key line and kills sessions.
+- session kill: the agent terminates sshd session processes for
+  the grant user. attribution of a session to a specific grant is
+  by key fingerprint in the openssh operational log where
+  available; where attribution is unavailable, revoke/expiry kills
+  all of the user's sshd sessions and the audit says so plainly —
+  break-glass sessions included. that bluntness is named here so
+  it is never a surprise mid-incident.
+
+caps the signature cannot override: ttl default 60m, hard max
+240m; one live ssh grant at a time (a second approval while one is
+live refuses; revoke or wait); cwd caps as exec; public key must
+parse as exactly one ed25519 key; user must equal config; reason
+non-empty, bounded. one pending proposal across all kinds,
+5-minute proposal expiry, denial cooldown ladder — unchanged.
+
+audit: proposal, issuance (grant id, fingerprint, ttl, cwd,
+purpose), key authorized/removed, revoke, expiry, session
+connect/disconnect as observed from the openssh operational log
+(user, source address, key fingerprint, timestamps) polled by the
+agent during the grant window. honest limit: sshd does not log
+commands in an interactive shell and this design does not pretend
+otherwise — the audit proves who connected when with which key
+for what stated purpose, not what they typed. shell history files
+are oz's, are not read by the agent, and are not audit.
+
+routing: proposals originate at the api (`local_ssh_propose` on
+the casu-mcp local property, intent pickup like exec) or inbound
+`ssh_propose` (always exposed, R is 14 tools from phase 3.5;
+exposes/issues nothing). `grant_status` reports kind ssh.
+`ssh_revoke` is exposed only while an ssh grant is live. deck
+fan-out and history ledger carry kind ssh like the other kinds.
 
 ### screenshot — gated, not R (amended Dec 14, 2026)
 
@@ -1552,6 +1651,13 @@ be written, mutations refuse (principle 6).
   revoke-all, grant presets ("disk cleanup", "project edit") that
   prefill verbs/paths/ttl for oz to approve locally. then disable
   the phase-0 ssh server, or record oz's ruling to keep it.
+- **phase 3.5 — ssh grant.** oz ruling Dec 18, 2026 (section 5):
+  temporary full shell, ephemeral key, passkey-signed purpose +
+  ttl + cwd, managed authorized-keys file, expiry/revoke kills
+  key and sessions, session audit from openssh log. prove: oz
+  approves an ssh grant, tacitus connects over tailnet with the
+  ephemeral key, expiry removes the key and drops the session,
+  audit shows the arc, break-glass key untouched throughout.
 - **phase 4 — second node.** Arch side / MacBook instance, same
   spec, per-node token and policy. only if phase 1–3 earn it.
 
@@ -1636,6 +1742,14 @@ the gate is the product; tests target it first.
   jobs; kind confusion grant/update/exec refuses both ways; replayed
   exec approval refuses; edited signed scope refuses; canonical exec
   fixtures pin the bytes (independent python cross-check).
+- ssh (phase 3.5): canonical fixture byte-identical page/agent;
+  kind confusion refuses both ways; non-ed25519/malformed key
+  refuses; ttl over cap refuses; second live grant refuses;
+  approval writes exactly one managed line with expiry-time +
+  tailnet from + grant-id comment; expiry and revoke remove the
+  line and kill sessions; startup clears managed file; signed
+  scope edited (key/cwd/ttl/user) refuses; page-echo canonical
+  form zero diffs on windows paths.
 - screenshot (phase 2.5): absent from tools/list in R, under a C
   grant that does not name it, and under a named grant with no
   `urls`; present only when verb, tool, paths, and urls all line up.
