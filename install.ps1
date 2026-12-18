@@ -39,6 +39,19 @@
 # rename-swap the exe and restart via the service failure actions below.
 # config.json stays read-only for the service; update never touches it.
 # every update after this one can be approved from the phone.
+# phase 3.5 ssh grant: this elevated install is also the one-time
+# sshd setup. it creates the managed authorized_keys dir/file
+# (acl: service modify, oz read), records ssh_user + managed dir +
+# sshd path in config, inserts a marked Match User block into
+# sshd_config adding the managed file as an additional
+# AuthorizedKeysFile (oz's own keys stay untouched and
+# authoritative for break-glass), sets sshd + local-agent
+# autostart explicitly and verifies both, and starts sshd. the
+# agent itself never edits sshd_config at runtime. re-running is
+# idempotent: the marked block is replaced in place, everything
+# else in sshd_config is preserved, and a timestamped backup is
+# kept whenever the file actually changes. -SkipSsh skips all of
+# it (health then reports ssh unavailable, proposals refuse).
 
 param(
     [string]$ExePath = (Join-Path $PSScriptRoot "local-agent.exe"),
@@ -46,7 +59,9 @@ param(
     [int]$Port = 47832,
     [string[]]$AllowRoot = @(),
     [switch]$RotateToken,
-    [switch]$SkipStart
+    [switch]$SkipStart,
+    [string]$SshUser = $env:USERNAME,
+    [switch]$SkipSsh
 )
 
 $ErrorActionPreference = "Stop"
@@ -122,7 +137,23 @@ if (-not (Test-Path $ConfigPath)) {
 # profile_root if the config predates it, generates the phase 2b relay
 # key when missing (printed once, configure the relay with it). token,
 # allow roots, audit settings, and approvers.json are untouched.
-& $DestExe config ensure --config $ConfigPath --profile-root $env:USERPROFILE
+$SshManagedDir = Join-Path $InstallDir "ssh"
+if ($ExistingConfig) {
+    try {
+        $cfgJson2 = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+        if ($cfgJson2.ssh_managed_dir) { $SshManagedDir = $cfgJson2.ssh_managed_dir }
+        if ($cfgJson2.ssh_user -and -not $PSBoundParameters.ContainsKey("SshUser")) { $SshUser = $cfgJson2.ssh_user }
+    } catch {
+        Write-Warning "could not parse existing config for ssh settings; using defaults"
+    }
+}
+$SshdExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
+$ensureArgs = @("config", "ensure", "--config", $ConfigPath, "--profile-root", $env:USERPROFILE)
+if (-not $SkipSsh) {
+    $ensureArgs += @("--ssh-user", $SshUser, "--ssh-managed-dir", $SshManagedDir)
+    if (Test-Path $SshdExe) { $ensureArgs += @("--ssh-sshd-path", $SshdExe) }
+}
+& $DestExe @ensureArgs
 if ($LASTEXITCODE -ne 0) { throw "config ensure failed" }
 
 # register or update the service FIRST: the virtual account
@@ -157,6 +188,150 @@ if (-not $svc) {
 # account (the restart trigger is the failure actions, not sc start).
 & icacls $DestExe /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:M" | Out-Null
 & icacls (Join-Path $InstallDir "updates") /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" | Out-Null
+
+# phase 3.5 ssh setup (one-time elevated, idempotent). see header.
+function Get-StartTypeText($name) {
+    $qc = & sc.exe qc $name 2>$null | Out-String
+    if ($qc -match "START_TYPE\s+:\s+\d+\s+(\S+)") { return $Matches[1] }
+    return "unknown"
+}
+if (-not $SkipSsh) {
+    $SshManagedFile = Join-Path $SshManagedDir "authorized_keys"
+    New-Item -ItemType Directory -Force -Path $SshManagedDir | Out-Null
+    if (-not (Test-Path $SshManagedFile)) {
+        New-Item -ItemType File -Path $SshManagedFile | Out-Null
+    }
+    # acl: service modify (agent writes grant lines), oz read,
+    # SYSTEM + Administrators full. inheritance flags on the dir
+    # so the agent's temp-file-and-rename rewrite of the managed
+    # file keeps the same acl.
+    & icacls $SshManagedDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" "$SshUser`:(OI)(CI)RX" | Out-Null
+    & icacls $SshManagedFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:M" "$SshUser`:R" | Out-Null
+    Write-Host "ssh managed authorized_keys: $SshManagedFile (service modify, $SshUser read)"
+
+    $sshdSvc = Get-Service sshd -ErrorAction SilentlyContinue
+    $SshdConfig = Join-Path $env:ProgramData "ssh\sshd_config"
+    if (-not $sshdSvc) {
+        Write-Warning "sshd service not found: OpenSSH Server is not installed. ssh grants will report unavailable until it is (Settings > Optional features > OpenSSH Server), then re-run this installer."
+    } elseif (-not (Test-Path $SshdConfig)) {
+        Write-Warning "sshd_config not found at $SshdConfig; skipping the Match block. ssh grants will report unavailable."
+    } else {
+        $lines = [System.IO.File]::ReadAllLines($SshdConfig)
+        # strip any previous marked block (idempotent replace)
+        $kept = @()
+        $inBlock = $false
+        foreach ($line in $lines) {
+            if ($line -match "^# BEGIN local-agent ssh grant") { $inBlock = $true; continue }
+            if ($line -match "^# END local-agent ssh grant") { $inBlock = $false; continue }
+            if (-not $inBlock) { $kept += $line }
+        }
+        # preserve oz's existing key files: a global AuthorizedKeysFile
+        # if one is set, else the windows default; plus the
+        # administrators file when it is referenced in the config or
+        # the ssh user is an administrator (break-glass stays first).
+        $keyFiles = @(".ssh/authorized_keys")
+        $seenMatch = $false
+        foreach ($line in $kept) {
+            if ($line -match "^\s*Match\s") { $seenMatch = $true }
+            if (-not $seenMatch -and $line -match "^\s*AuthorizedKeysFile\s+(.+)$") {
+                $keyFiles = @($Matches[1] -split "\s+" | ForEach-Object { $_.Trim('"') } | Where-Object { $_ })
+                break
+            }
+        }
+        $adminKeys = "__PROGRAMDATA__/ssh/administrators_authorized_keys"
+        $isAdmin = $false
+        if ($SshUser -eq $env:USERNAME) {
+            $isAdmin = [bool]((whoami /groups) -match "S-1-5-32-544")
+        }
+        if (($kept -join "`n") -match "administrators_authorized_keys" -or $isAdmin) {
+            if ($keyFiles -notcontains $adminKeys) { $keyFiles += $adminKeys }
+        }
+        if ($keyFiles.Count -eq 0) { $keyFiles = @(".ssh/authorized_keys") }
+        $managedFwd = $SshManagedFile -replace "\\", "/"
+        if ($keyFiles -notcontains $managedFwd) {
+            # managed file goes second, right after oz's own, so
+            # break-glass keys stay authoritative (spec section 5)
+            $keyFiles = @($keyFiles[0], $managedFwd) + @($keyFiles | Select-Object -Skip 1)
+        }
+        $quoted = ($keyFiles | ForEach-Object { '"' + $_ + '"' }) -join " "
+        $block = @(
+            "# BEGIN local-agent ssh grant (phase 3.5) - managed by install.ps1, do not edit",
+            "Match User $SshUser",
+            "    AuthorizedKeysFile $quoted",
+            "Match all",
+            "# END local-agent ssh grant (phase 3.5)"
+        )
+        # insert before the first existing Match block (a Match
+        # block at the end would lose to the default administrators
+        # Match for an admin user; Match all restores global scope
+        # for everything after ours), else append.
+        $insertAt = $kept.Count
+        for ($i = 0; $i -lt $kept.Count; $i++) {
+            if ($kept[$i] -match "^\s*Match\s") { $insertAt = $i; break }
+        }
+        $newLines = @()
+        if ($insertAt -gt 0) { $newLines += $kept[0..($insertAt - 1)] }
+        $newLines += $block
+        if ($insertAt -lt $kept.Count) { $newLines += $kept[$insertAt..($kept.Count - 1)] }
+        $newText = ($newLines -join "`r`n") + "`r`n"
+        $configChanged = (($lines -join "`n") -ne ($newLines -join "`n"))
+        if ($configChanged) {
+            $backup = $SshdConfig + ".local-agent-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+            Copy-Item $SshdConfig $backup
+            [System.IO.File]::WriteAllText($SshdConfig, $newText, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "sshd_config: marked Match User $SshUser block written (backup: $backup)"
+            if (Test-Path $SshdExe) {
+                & $SshdExe -t -f $SshdConfig
+                if ($LASTEXITCODE -ne 0) {
+                    # if the backup fails -t too, the failure
+                    # pre-exists our block (missing host keys on a
+                    # never-started sshd is the usual cause): keep
+                    # the block, warn, and let service start sort
+                    # host keys out. only a failure we introduced
+                    # restores and throws.
+                    & $SshdExe -t -f $backup
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "sshd -t fails on the pre-existing config too (host keys?); keeping the Match block. sshd start below is the real test."
+                    } else {
+                        Copy-Item $backup $SshdConfig -Force
+                        throw "sshd -t rejected the updated sshd_config; restored backup $backup"
+                    }
+                } else {
+                    Write-Host "sshd_config validated with sshd -t"
+                }
+            }
+        } else {
+            Write-Host "sshd_config: marked Match block already current, unchanged"
+        }
+        if (($kept -join "`n") -match "(?m)^\s*PubkeyAuthentication\s+no") {
+            Write-Warning "sshd_config sets PubkeyAuthentication no; ssh grants cannot authenticate until that changes (left untouched)."
+        }
+        # autostart explicitly, then verify; start/restart to apply.
+        & sc.exe config sshd start= auto | Out-Null
+        $sshdStart = Get-StartTypeText "sshd"
+        Write-Host "sshd autostart: $sshdStart (want AUTO_START)"
+        if ($sshdStart -ne "AUTO_START") {
+            Write-Warning "sshd autostart is $sshdStart, not AUTO_START; check the sshd service manually."
+        }
+        $sshdSvc = Get-Service sshd
+        if ($configChanged -and $sshdSvc.Status -eq "Running") {
+            Write-Host "restarting sshd to apply sshd_config (existing ssh sessions will drop)..."
+            Restart-Service sshd -Force
+        } elseif ($sshdSvc.Status -ne "Running") {
+            Write-Host "starting sshd..."
+            Start-Service sshd
+        }
+        $sshdSvc = Get-Service sshd
+        Write-Host "sshd service: $($sshdSvc.Status), start type $sshdStart"
+    }
+}
+# local-agent autostart is set by sc.exe config above (start=
+# auto); verify and say so, same as sshd.
+$agentStart = Get-StartTypeText $ServiceName
+Write-Host "local-agent autostart: $agentStart (want AUTO_START)"
+if ($agentStart -ne "AUTO_START") {
+    Write-Warning "local-agent autostart is $agentStart, not AUTO_START; check the service manually."
+}
 
 # the virtual service account needs modify on the allow roots: phase 2a
 # write tools create/update/delete inside granted scopes there. this is
@@ -214,6 +389,11 @@ Write-Host "self-update: tacitus proposes a release, you approve version + hashe
 Write-Host "             on the phone; the agent swaps under helper supervision"
 Write-Host "             and rolls back if the new binary fails health. manual"
 Write-Host "             upgrade via this installer always remains available."
+Write-Host "ssh grants: tacitus proposes an ephemeral key + purpose + ttl,"
+Write-Host "             you approve the full shell on the phone; the key"
+Write-Host "             dies at expiry/revoke and sessions are killed."
+Write-Host "             verify any time: service_list name=sshd (start_type"
+Write-Host "             automatic), health (ssh_available true)."
 Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
 Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
 Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"
