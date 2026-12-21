@@ -105,12 +105,20 @@ Write-Host "install dir : $InstallDir"
 Write-Host "allow roots : $($AllowRoot -join ', ')"
 Write-Host "port        : $Port (loopback only)"
 
-# stop an existing service before replacing the exe
+# stop existing services before replacing the exe. the ssh sync
+# service runs the same exe, so leaving it up locks the file and
+# Copy-Item fails (proven on rerun, dec 21 2026).
 $svc = Get-Service $ServiceName -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne "Stopped") {
-    Write-Host "stopping existing service..."
-    Stop-Service $ServiceName -Force
-    $svc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+$SyncName = "local-agent-ssh-sync"
+$syncSvc = Get-Service $SyncName -ErrorAction SilentlyContinue
+$syncWasRunning = $syncSvc -and $syncSvc.Status -ne "Stopped"
+foreach ($name in @($SyncName, $ServiceName)) {
+    $s = Get-Service $name -ErrorAction SilentlyContinue
+    if ($s -and $s.Status -ne "Stopped") {
+        Write-Host "stopping existing service $name..."
+        Stop-Service $name -Force
+        $s.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -220,10 +228,8 @@ if (-not $SkipSsh) {
     if (-not (Test-Path $SshTrustedFile)) { New-Item -ItemType File -Path $SshTrustedFile | Out-Null }
     & icacls $SshTrustedFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
     Write-Host "ssh trusted authorized_keys: $SshTrustedFile (SYSTEM + Administrators only)"
-    $SyncName = "local-agent-ssh-sync"
     $syncBin = "`"$DestExe`" ssh-sync --source `"$SshManagedFile`" --dest `"$SshTrustedFile`""
     if (Get-Service $SyncName -ErrorAction SilentlyContinue) {
-        Stop-Service $SyncName -Force -ErrorAction SilentlyContinue
         & sc.exe config $SyncName binPath= $syncBin start= auto obj= LocalSystem | Out-Null
     } else {
         & sc.exe create $SyncName binPath= $syncBin start= auto obj= LocalSystem | Out-Null
@@ -367,6 +373,10 @@ Write-Host "the dedicated-account containment working as designed; grant narrowl
 Write-Host "profile-relative suspects now resolve against profile_root in config"
 Write-Host "(your profile), not the service account profile."
 
+if ($SkipSsh -and $syncWasRunning -and -not $SkipStart) {
+    Start-Service $SyncName
+    Write-Host "ssh sync service restarted: $((Get-Service $SyncName).Status)"
+}
 if (-not $SkipStart) {
     Start-Service $ServiceName
     $healthy = $false

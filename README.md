@@ -380,8 +380,9 @@ prerequisite: gigabytes free, not megabytes. then, in order:
    tailscale interface, password auth off; prove `whoami` over the
    tailnet. this is bootstrap/break-glass and gets disabled once the
    agent is proven (spec principle 7).
-2. copy `local-agent.exe` + `install.ps1` to the Lenovo, elevated
-   powershell:
+2. release zip extracts a `local-agent\` subfolder: from the
+   download dir, `cd la\local-agent` first (adjust `la` to the
+   extract dir), then elevated powershell:
    `powershell -ExecutionPolicy Bypass -File .\install.ps1`
    it creates `%ProgramData%\local-agent`, generates the token
    (shown once — that is the only copy), registers the service as
@@ -399,7 +400,8 @@ prerequisite: gigabytes free, not megabytes. then, in order:
    denylist read refuses, `audit verify` passes.
 
 upgrade: re-run `install.ps1` elevated with the new exe beside it. it
-stops the service, replaces the exe, records `profile_root`, widens
+stops both services (`local-agent` + `local-agent-ssh-sync`, same
+exe), replaces the exe, restarts both, records `profile_root`, widens
 allow-root acls to modify, and restarts — config, token, and audit are
 preserved, and live grants die with the restart (by design).
 
