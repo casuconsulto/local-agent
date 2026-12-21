@@ -40,13 +40,20 @@
 # config.json stays read-only for the service; update never touches it.
 # every update after this one can be approved from the phone.
 # phase 3.5 ssh grant: this elevated install is also the one-time
-# sshd setup. it creates the managed authorized_keys dir/file
-# (acl: service modify, oz read), records ssh_user + managed dir +
-# sshd path in config, inserts a marked Match User block into
-# sshd_config adding the managed file as an additional
-# AuthorizedKeysFile (oz's own keys stay untouched and
-# authoritative for break-glass), sets sshd + local-agent
-# autostart explicitly and verifies both, and starts sshd. the
+# sshd setup. windows sshd StrictModes refuses an authorized_keys
+# writable by the agent service account, and AuthorizedKeysCommand
+# is unsupported on windows openssh, so the agent writes grant lines
+# to its managed file (acl: service modify, oz read) and a SYSTEM
+# sync service (local-agent-ssh-sync, same exe) validates each line
+# strictly and copies it to a trusted file under ProgramData\ssh
+# (acl: SYSTEM + Administrators only) that sshd actually reads.
+# records ssh_user + managed dir + sshd path in config, appends a
+# marked Match User block at the END of sshd_config (after the
+# default Match Group administrators block, which otherwise
+# overrides AuthorizedKeysFile for admin users) naming oz's own
+# keys, the trusted file, and administrators keys. sets sshd,
+# sync, and local-agent autostart explicitly, verifies, starts
+# sshd. the
 # agent itself never edits sshd_config at runtime. re-running is
 # idempotent: the marked block is replaced in place, everything
 # else in sshd_config is preserved, and a timestamped backup is
@@ -150,7 +157,8 @@ if ($ExistingConfig) {
 $SshdExe = Join-Path $env:SystemRoot "System32\OpenSSH\sshd.exe"
 $ensureArgs = @("config", "ensure", "--config", $ConfigPath, "--profile-root", $env:USERPROFILE)
 if (-not $SkipSsh) {
-    $ensureArgs += @("--ssh-user", $SshUser, "--ssh-managed-dir", $SshManagedDir)
+    $SshTrustedFile = Join-Path $env:ProgramData "ssh\local-agent_authorized_keys"
+    $ensureArgs += @("--ssh-user", $SshUser, "--ssh-managed-dir", $SshManagedDir, "--ssh-trusted-file", $SshTrustedFile)
     if (Test-Path $SshdExe) { $ensureArgs += @("--ssh-sshd-path", $SshdExe) }
 }
 & $DestExe @ensureArgs
@@ -208,6 +216,21 @@ if (-not $SkipSsh) {
     & icacls $SshManagedDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "$ServiceAccount`:(OI)(CI)M" "$SshUser`:(OI)(CI)RX" | Out-Null
     & icacls $SshManagedFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" "$ServiceAccount`:M" "$SshUser`:R" | Out-Null
     Write-Host "ssh managed authorized_keys: $SshManagedFile (service modify, $SshUser read)"
+    New-Item -ItemType Directory -Force -Path (Split-Path $SshTrustedFile) | Out-Null
+    if (-not (Test-Path $SshTrustedFile)) { New-Item -ItemType File -Path $SshTrustedFile | Out-Null }
+    & icacls $SshTrustedFile /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
+    Write-Host "ssh trusted authorized_keys: $SshTrustedFile (SYSTEM + Administrators only)"
+    $SyncName = "local-agent-ssh-sync"
+    $syncBin = "`"$DestExe`" ssh-sync --source `"$SshManagedFile`" --dest `"$SshTrustedFile`""
+    if (Get-Service $SyncName -ErrorAction SilentlyContinue) {
+        Stop-Service $SyncName -Force -ErrorAction SilentlyContinue
+        & sc.exe config $SyncName binPath= $syncBin start= auto obj= LocalSystem | Out-Null
+    } else {
+        & sc.exe create $SyncName binPath= $syncBin start= auto obj= LocalSystem | Out-Null
+    }
+    & sc.exe failure $SyncName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+    Start-Service $SyncName
+    Write-Host "ssh sync service: $((Get-Service $SyncName).Status), start type $(Get-StartTypeText $SyncName)"
 
     $sshdSvc = Get-Service sshd -ErrorAction SilentlyContinue
     $SshdConfig = Join-Path $env:ProgramData "ssh\sshd_config"
@@ -247,9 +270,9 @@ if (-not $SkipSsh) {
             if ($keyFiles -notcontains $adminKeys) { $keyFiles += $adminKeys }
         }
         if ($keyFiles.Count -eq 0) { $keyFiles = @(".ssh/authorized_keys") }
-        $managedFwd = $SshManagedFile -replace "\\", "/"
+        $managedFwd = $SshTrustedFile -replace "\\", "/"
         if ($keyFiles -notcontains $managedFwd) {
-            # managed file goes second, right after oz's own, so
+            # trusted file goes second, right after oz's own, so
             # break-glass keys stay authoritative (spec section 5)
             $keyFiles = @($keyFiles[0], $managedFwd) + @($keyFiles | Select-Object -Skip 1)
         }
@@ -261,18 +284,12 @@ if (-not $SkipSsh) {
             "Match all",
             "# END local-agent ssh grant (phase 3.5)"
         )
-        # insert before the first existing Match block (a Match
-        # block at the end would lose to the default administrators
-        # Match for an admin user; Match all restores global scope
-        # for everything after ours), else append.
-        $insertAt = $kept.Count
-        for ($i = 0; $i -lt $kept.Count; $i++) {
-            if ($kept[$i] -match "^\s*Match\s") { $insertAt = $i; break }
-        }
-        $newLines = @()
-        if ($insertAt -gt 0) { $newLines += $kept[0..($insertAt - 1)] }
-        $newLines += $block
-        if ($insertAt -lt $kept.Count) { $newLines += $kept[$insertAt..($kept.Count - 1)] }
+        # append at the very end, after the default Match Group
+        # administrators block: proven on device 2026-12-21, that
+        # block otherwise overrides AuthorizedKeysFile for an admin
+        # user and the grant file is never consulted. Match all
+        # inside our block restores global scope after it.
+        $newLines = @($kept) + $block
         $newText = ($newLines -join "`r`n") + "`r`n"
         $configChanged = (($lines -join "`n") -ne ($newLines -join "`n"))
         if ($configChanged) {
@@ -396,5 +413,5 @@ Write-Host "             verify any time: service_list name=sshd (start_type"
 Write-Host "             automatic), health (ssh_available true)."
 Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
 Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
-Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; tailscale serve --https=443 off"
+Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; sc.exe delete local-agent-ssh-sync; tailscale serve --https=443 off"
 Write-Host "           audit log and trash stay in $InstallDir unless you purge them yourself."

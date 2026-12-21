@@ -314,6 +314,12 @@ func (a *agent) sshAvailability() (bool, string) {
 	if clearErr != "" {
 		return false, "managed authorized_keys could not be cleared at startup: " + clearErr
 	}
+	if a.cfg.SSHTrustedFile == "" {
+		return false, "ssh trusted file not configured (SYSTEM sync service setup absent; re-run elevated installer)"
+	}
+	if _, err := os.Stat(expandPath(a.cfg.SSHTrustedFile)); err != nil {
+		return false, "ssh trusted authorized_keys absent (sync service setup incomplete; re-run elevated installer)"
+	}
 	info, err := os.Stat(a.sshManagedFile())
 	if err != nil || info.IsDir() {
 		return false, "managed authorized_keys file absent (installer creates it with the sshd Match block)"

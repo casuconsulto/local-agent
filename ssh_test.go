@@ -57,6 +57,11 @@ func enableSSH(t *testing.T, rig *testRig) *sshRigHooks {
 	if err := os.WriteFile(filepath.Join(managedDir, "authorized_keys"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	trusted := filepath.Join(rig.agent.cfg.configDir, "trusted_authorized_keys")
+	if err := os.WriteFile(trusted, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rig.agent.cfg.SSHTrustedFile = trusted
 	sshdStub := filepath.Join(rig.agent.cfg.configDir, "sshd-stub")
 	writeFile(t, sshdStub, "stub")
 	rig.agent.cfg.SSHDPath = sshdStub
@@ -404,11 +409,11 @@ func TestSSHUnavailableRefuses(t *testing.T) {
 	if h["ssh_available"] != false || h["ssh_unavailable_reason"] == "" {
 		t.Fatalf("health ssh fields: %v", h)
 	}
-	// user set but managed file absent.
+	// user set but trusted/managed files absent.
 	rig.agent.cfg.SSHUser = "oz"
 	resetProposalRate(rig)
 	if _, err := rig.agent.proposeSSH(sshReq(rig, key)); err == nil ||
-		!strings.Contains(err.Error(), "managed authorized_keys") {
+		!strings.Contains(err.Error(), "trusted") {
 		t.Fatalf("propose without managed file: %v", err)
 	}
 	// managed file present but sshd absent at recorded path.

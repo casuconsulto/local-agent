@@ -44,6 +44,8 @@ func main() {
 		err = cmdConfig(os.Args[2:])
 	case "approve":
 		err = cmdApprove(os.Args[2:])
+	case "ssh-sync":
+		err = cmdSSHSync(os.Args[2:])
 	case "update-helper":
 		err = cmdUpdateHelper(os.Args[2:])
 	case "version", "--version", "-version":
@@ -82,7 +84,7 @@ usage:
   local-agent token generate [--config path] [--allow-root path]... [--port n] [--node name] [--profile-root path]
   local-agent token rotate [--config path]
   local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url]
-                    [--ssh-user user] [--ssh-managed-dir path] [--ssh-sshd-path path]
+                    [--ssh-user user] [--ssh-managed-dir path] [--ssh-trusted-file path] [--ssh-sshd-path path]
   local-agent approve enroll --name <key-name> [--config path]
   local-agent approve list [--config path]
   local-agent approve revoke [--config path] <key-name>
@@ -91,6 +93,7 @@ usage:
   local-agent approve notify-revoke [--config path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
+  local-agent ssh-sync --source <managed> --dest <trusted>  (internal: SYSTEM sync service)
   local-agent update-helper --pending <path>   (internal: spawned by a signed self-update)
 
 the agent binds 127.0.0.1 only and is reached through tailscale serve.
@@ -524,7 +527,7 @@ func cmdRevoke(args []string, all bool) error {
 // approvers.json (the pinned passkey store beside the config).
 func cmdConfig(args []string) error {
 	if len(args) < 1 || args[0] != "ensure" {
-		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url] [--ssh-user user] [--ssh-managed-dir path] [--ssh-sshd-path path]")
+		return errors.New("usage: local-agent config ensure [--config path] [--profile-root path] [--relay-base-url url] [--ssh-user user] [--ssh-managed-dir path] [--ssh-trusted-file path] [--ssh-sshd-path path]")
 	}
 	fs := flag.NewFlagSet("config ensure", flag.ContinueOnError)
 	configPath := fs.String("config", defaultConfigPath(), "config file path")
@@ -532,6 +535,7 @@ func cmdConfig(args []string) error {
 	relayBaseURL := fs.String("relay-base-url", "", "phone-approval relay base url to record")
 	sshUser := fs.String("ssh-user", "", "ssh login phase 3.5 grants authorize keys for (installer-recorded)")
 	sshManagedDir := fs.String("ssh-managed-dir", "", "managed authorized_keys dir (default <config dir>/ssh)")
+	sshTrustedFile := fs.String("ssh-trusted-file", "", "sshd-trusted authorized_keys written by SYSTEM sync service")
 	sshSSHDPath := fs.String("ssh-sshd-path", "", "sshd binary path for the ssh availability check")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -555,6 +559,10 @@ func cmdConfig(args []string) error {
 	}
 	if *sshManagedDir != "" && cfg.SSHManagedDir != *sshManagedDir {
 		cfg.SSHManagedDir = *sshManagedDir
+		changed = true
+	}
+	if *sshTrustedFile != "" && cfg.SSHTrustedFile != *sshTrustedFile {
+		cfg.SSHTrustedFile = *sshTrustedFile
 		changed = true
 	}
 	if *sshSSHDPath != "" && cfg.SSHDPath != *sshSSHDPath {

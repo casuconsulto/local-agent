@@ -31,3 +31,11 @@ func runServer(srv *http.Server, ln net.Listener) error {
 		return srv.Shutdown(shutdownCtx)
 	}
 }
+
+func runServiceFunc(name string, work func(<-chan struct{}) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan struct{})
+	go func() { <-ctx.Done(); close(done) }()
+	return work(done)
+}

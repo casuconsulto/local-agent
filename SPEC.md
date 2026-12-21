@@ -1269,14 +1269,29 @@ key lifecycle:
   not shell confinement, and the card lists them. `expiry-time`
   makes sshd itself refuse the key after the window even if the
   agent is down.
-- sshd integration is installer-owned, one-time elevated: a marked
-  block in sshd_config `Match User <user>` adding the managed file
-  as a second `AuthorizedKeysFile` (oz's own authorized_keys stays
-  untouched and authoritative for break-glass), sshd service
-  autostart verified. if sshd or the managed file is absent,
-  `health` reports ssh unavailable and proposals refuse — the
-  agent never edits sshd_config at runtime and never writes oz's
-  own authorized_keys.
+- sshd integration is installer-owned, one-time elevated. proven
+  broken on device 2026-12-21 (v0.5.0): windows sshd StrictModes
+  refuses an authorized_keys writable by NT SERVICE\local-agent,
+  the default `Match Group administrators` block overrides an
+  earlier `Match User` AuthorizedKeysFile for admin users, and
+  StrictModes is invalid inside Match. AuthorizedKeysCommand is
+  unsupported on windows openssh. route (v0.5.1): agent writes the
+  managed file as above; a SYSTEM sync service
+  (local-agent-ssh-sync, same exe, `ssh-sync` subcommand) polls it,
+  validates every line strictly against the grant-line shape
+  (expiry-time, from=tailnet, forwarding bans, ed25519, grant-id
+  comment; anything else dropped), and copies valid lines
+  atomically to a trusted file
+  (`%ProgramData%\ssh\local-agent_authorized_keys`, acl SYSTEM +
+  Administrators only) that sshd reads. sync stop clears trusted
+  file (fail closed). installer appends marked `Match User <user>`
+  block at END of sshd_config, after administrators block, naming
+  oz's own keys, trusted file, administrators keys; oz's own
+  authorized_keys untouched. sshd + sync autostart verified. if
+  sshd, managed, or trusted file absent, `health` reports ssh
+  unavailable and proposals refuse — agent never edits sshd_config
+  at runtime and never writes oz's own authorized_keys. sync lag
+  ~1s both directions; expiry-time bounds regardless.
 - expiry: agent sweeper removes the grant's line at `expires_at`
   and kills live sessions (below). agent restart does not extend
   anything: grants are memory-only like all grants, and on startup

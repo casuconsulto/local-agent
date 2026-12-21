@@ -67,6 +67,8 @@ var (
 	svcMainCallback           uintptr
 	svcCurrentState           uint32 = serviceStartPending
 	svcServer                 *http.Server
+	svcName                   string
+	svcWork                   func(<-chan struct{}) error
 	svcListener               net.Listener
 	svcRunErr                 error
 )
@@ -96,11 +98,16 @@ func svcHandler(control, eventType, eventData, context uintptr) uintptr {
 }
 
 func runServer(srv *http.Server, ln net.Listener) error {
-	name, err := syscall.UTF16PtrFromString("local-agent")
+	svcServer, svcListener = srv, ln
+	return runServiceFunc("local-agent", nil)
+}
+
+func runServiceFunc(svcname string, work func(<-chan struct{}) error) error {
+	svcName, svcWork = svcname, work
+	name, err := syscall.UTF16PtrFromString(svcname)
 	if err != nil {
 		return err
 	}
-	svcServer, svcListener = srv, ln
 	svcMainCallback = syscall.NewCallback(svcMain)
 	table := []serviceTableEntry{
 		{ServiceName: name, ServiceProc: svcMainCallback},
@@ -110,7 +117,14 @@ func runServer(srv *http.Server, ln net.Listener) error {
 	ret, _, callErr := procStartCtrlDispatcher.Call(uintptr(unsafe.Pointer(&table[0])))
 	if ret == 0 {
 		if errno, ok := callErr.(syscall.Errno); ok && errno == errFailedController {
-			return runConsole(srv, ln) // not started by the SCM
+			if svcWork != nil {
+				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+				defer stop()
+				done := make(chan struct{})
+				go func() { <-ctx.Done(); close(done) }()
+				return svcWork(done)
+			}
+			return runConsole(svcServer, svcListener) // not started by the SCM
 		}
 		return callErr
 	}
@@ -120,7 +134,7 @@ func runServer(srv *http.Server, ln net.Listener) error {
 // svcMain is the SERVICE_MAIN_FUNCTION the dispatcher invokes. it owns the
 // handler registration and the running/stopped status reports.
 func svcMain(argc, argv uintptr) uintptr {
-	name, err := syscall.UTF16PtrFromString("local-agent")
+	name, err := syscall.UTF16PtrFromString(svcName)
 	if err != nil {
 		svcRunErr = err
 		return 0
@@ -135,6 +149,12 @@ func svcMain(argc, argv uintptr) uintptr {
 	svcStatusHandle = handle
 	svcSetStatus(serviceStartPending)
 
+	if svcWork != nil {
+		svcSetStatus(serviceRunning)
+		svcRunErr = svcWork(svcStopCh)
+		svcSetStatus(serviceStopped)
+		return 0
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- svcServer.Serve(svcListener) }()
 	svcSetStatus(serviceRunning)

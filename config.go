@@ -67,7 +67,10 @@ type config struct {
 	// availability check; empty = platform default locations.
 	SSHUser       string `json:"ssh_user,omitempty"`
 	SSHManagedDir string `json:"ssh_managed_dir,omitempty"`
-	SSHDPath      string `json:"ssh_sshd_path,omitempty"`
+	// SSHTrustedFile is sshd-read copy written by SYSTEM sync
+	// service; empty = sync setup absent, ssh unavailable.
+	SSHTrustedFile string `json:"ssh_trusted_file,omitempty"`
+	SSHDPath       string `json:"ssh_sshd_path,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
