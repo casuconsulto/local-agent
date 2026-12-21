@@ -47,10 +47,12 @@
 # sync service (local-agent-ssh-sync, same exe) validates each line
 # strictly and copies it to a trusted file under ProgramData\ssh
 # (acl: SYSTEM + Administrators only) that sshd actually reads.
-# records ssh_user + managed dir + sshd path in config, appends a
-# marked Match User block at the END of sshd_config (after the
-# default Match Group administrators block, which otherwise
-# overrides AuthorizedKeysFile for admin users) naming oz's own
+# records ssh_user + managed dir + sshd path in config, inserts a
+# marked Match User block BEFORE the default Match Group
+# administrators block in sshd_config (sshd first-obtained
+# AuthorizedKeysFile wins; after it, only administrators keys are
+# consulted and the grant key is denied - device-proven
+# 2026-12-21) naming oz's own
 # keys, the trusted file, and administrators keys. sets sshd,
 # sync, and local-agent autostart explicitly, verifies, starts
 # sshd. the
@@ -290,12 +292,24 @@ if (-not $SkipSsh) {
             "Match all",
             "# END local-agent ssh grant (phase 3.5)"
         )
-        # append at the very end, after the default Match Group
-        # administrators block: proven on device 2026-12-21, that
-        # block otherwise overrides AuthorizedKeysFile for an admin
-        # user and the grant file is never consulted. Match all
-        # inside our block restores global scope after it.
-        $newLines = @($kept) + $block
+        # insert BEFORE the default Match Group administrators
+        # block: sshd first-obtained AuthorizedKeysFile wins, so
+        # after it only administrators_authorized_keys is consulted
+        # for an admin user and the grant key is denied
+        # (device-proven 2026-12-21; v0.5.1 appended at end and
+        # the drill key was refused). no administrators block:
+        # append at end. Match all inside our block restores
+        # global scope before the administrators block.
+        $adminIdx = -1
+        for ($i = 0; $i -lt $kept.Count; $i++) {
+            if ($kept[$i] -match "^\s*Match\s+Group\s+administrators\b") { $adminIdx = $i; break }
+        }
+        if ($adminIdx -ge 0) {
+            $newLines = @($kept[0..($adminIdx - 1)]) + $block + @($kept[$adminIdx..($kept.Count - 1)])
+            if ($adminIdx -eq 0) { $newLines = $block + @($kept) }
+        } else {
+            $newLines = @($kept) + $block
+        }
         $newText = ($newLines -join "`r`n") + "`r`n"
         $configChanged = (($lines -join "`n") -ne ($newLines -join "`n"))
         if ($configChanged) {

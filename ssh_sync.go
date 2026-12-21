@@ -44,6 +44,10 @@ func syncSSHKeys(source, dest string) error {
 	if cur, err := os.ReadFile(dest); err == nil && bytes.Equal(cur, []byte(out)) {
 		return nil
 	}
+	// rename below lands a fresh tmp file that inherits the parent
+	// dir acl (ProgramData\\ssh grants Authenticated Users RX),
+	// which sshd StrictModes refuses. acl is reapplied after every
+	// write; failure removes dest (fail closed, next poll retries).
 	tmp := dest + ".tmp"
 	if err := os.WriteFile(tmp, []byte(out), 0o600); err != nil {
 		return err
@@ -55,7 +59,13 @@ func syncSSHKeys(source, dest string) error {
 		if rerr := os.Remove(dest); rerr != nil && !os.IsNotExist(rerr) {
 			return err
 		}
-		return os.Rename(tmp, dest)
+		if err := os.Rename(tmp, dest); err != nil {
+			return err
+		}
+	}
+	if err := platformApplyTrustedACL(dest); err != nil {
+		os.Remove(dest)
+		return err
 	}
 	return nil
 }
@@ -83,7 +93,9 @@ func cmdSSHSync(args []string) error {
 			select {
 			case <-stop:
 				// fail closed on stop: clear trusted keys.
-				_ = os.WriteFile(*dest, nil, 0o600)
+				if os.WriteFile(*dest, nil, 0o600) == nil {
+					_ = platformApplyTrustedACL(*dest)
+				}
 				return nil
 			case <-time.After(*interval):
 			}

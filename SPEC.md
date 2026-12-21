@@ -1272,10 +1272,16 @@ key lifecycle:
 - sshd integration is installer-owned, one-time elevated. proven
   broken on device 2026-12-21 (v0.5.0): windows sshd StrictModes
   refuses an authorized_keys writable by NT SERVICE\local-agent,
-  the default `Match Group administrators` block overrides an
-  earlier `Match User` AuthorizedKeysFile for admin users, and
-  StrictModes is invalid inside Match. AuthorizedKeysCommand is
-  unsupported on windows openssh. route (v0.5.1): agent writes the
+  sshd first-obtained AuthorizedKeysFile wins (a `Match User`
+  block after the default `Match Group administrators` block is
+  never consulted for admin users; v0.5.1 appended at end and the
+  drill key was denied, manual move before it fixed signing), the
+  trusted file inherits Authenticated Users RX from
+  `%ProgramData%\ssh` on every sync rename (StrictModes refuses;
+  installer-set acl does not survive rename), and StrictModes is
+  invalid inside Match. AuthorizedKeysCommand is
+  unsupported on windows openssh. route (v0.5.1, ordering/acl
+  corrected v0.5.3): agent writes the
   managed file as above; a SYSTEM sync service
   (local-agent-ssh-sync, same exe, `ssh-sync` subcommand) polls it,
   validates every line strictly against the grant-line shape
@@ -1283,9 +1289,12 @@ key lifecycle:
   comment; anything else dropped), and copies valid lines
   atomically to a trusted file
   (`%ProgramData%\ssh\local-agent_authorized_keys`, acl SYSTEM +
-  Administrators only) that sshd reads. sync stop clears trusted
-  file (fail closed). installer appends marked `Match User <user>`
-  block at END of sshd_config, after administrators block, naming
+  Administrators only, inheritance stripped, reapplied by sync on
+  every write; acl failure removes the file, fail closed) that
+  sshd reads. sync stop clears trusted file (fail closed).
+  installer inserts marked `Match User <user>` block BEFORE the
+  administrators block in sshd_config (appended at end only when
+  no administrators block exists), naming
   oz's own keys, trusted file, administrators keys; oz's own
   authorized_keys untouched. sshd + sync autostart verified. if
   sshd, managed, or trusted file absent, `health` reports ssh

@@ -104,7 +104,10 @@ only, so approval issues the grant and jobs start explicitly via
 refusal, pending-leaves-queued, denial cooldown deferral, expiry,
 forged-answer refusal, claim/complete retry, ambient loop); the
 api-side intents routes and a live pickup on the Lenovo are still
-owed. phase 3.5 (v0.5.1-phase35-ssh, Dec 21, 2026 sshd-integration fix; v0.5.0 Dec 18,
+owed. phase 3.5 (v0.5.3-phase35-ssh, Dec 21, 2026: Match User
+block before administrators block + sync reapplies trusted-file
+acl inheritance-stripped on every write, both device-proven in
+drill; v0.5.1 sshd-integration fix, v0.5.0 Dec 18,
 not installed on the Lenovo) adds the ssh grant kind: a temporary
 full user shell, honestly scoped by ttl + purpose + audit + key
 expiry, not by confinement. proposals originate as api intents

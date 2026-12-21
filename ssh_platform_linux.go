@@ -161,3 +161,5 @@ func parseJournalSSHText(text string) []sshLogEvent {
 	}
 	return events
 }
+
+func platformApplyTrustedACL(path string) error { return nil }

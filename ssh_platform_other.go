@@ -26,3 +26,5 @@ func platformKillSSHSessions(user, fingerprint string) (sshKillResult, error) {
 func platformSSHLogEvents(g *sshGrant, since time.Time) ([]sshLogEvent, error) {
 	return nil, errors.New("ssh session log polling unsupported on " + runtime.GOOS)
 }
+
+func platformApplyTrustedACL(path string) error { return nil }

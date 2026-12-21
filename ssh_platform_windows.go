@@ -99,3 +99,21 @@ func platformSSHLogEvents(g *sshGrant, since time.Time) ([]sshLogEvent, error) {
 	}
 	return parseWevtutilText(string(out)), nil
 }
+
+// platformApplyTrustedACL strips inheritance and grants only SYSTEM
+// + Administrators on the trusted file. the sync tmp+rename inherits
+// ProgramData\\ssh acl (Authenticated Users RX), which sshd
+// StrictModes refuses (device-proven 2026-12-21); installer-set acl
+// does not survive the rename, so sync reapplies on every write.
+func platformApplyTrustedACL(path string) error {
+	icacls := "icacls.exe"
+	if root := os.Getenv("SystemRoot"); root != "" {
+		icacls = filepath.Join(root, "System32", "icacls.exe")
+	}
+	_, err := runFixed(context.Background(), 15*time.Second, icacls, path,
+		"/inheritance:r", "/grant:r", "SYSTEM:F", "Administrators:F")
+	if err != nil {
+		return fmt.Errorf("icacls trusted file: %w", err)
+	}
+	return nil
+}
