@@ -466,7 +466,7 @@ func (a *agent) proposalQueueFull() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a.promoteQueueLocked(s.now())
-	return len(s.queue) >= queueMaxQueued
+	return len(s.queue) >= a.cfg.Settings.QueueMaxQueued
 }
 
 // expireSignableLocked records a lapsed signable proposal as
@@ -522,7 +522,7 @@ func (a *agent) proposeGateLocked(now time.Time) error {
 	if s.loadErr != nil {
 		return fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr)
 	}
-	if len(s.queue) >= queueMaxQueued {
+	if len(s.queue) >= a.cfg.Settings.QueueMaxQueued {
 		return fmt.Errorf("proposal queue full: %d queued + %d signable across grant, update, exec, and ssh; cancel a queued proposal or wait",
 			len(s.queue), boolToInt(s.pending != nil))
 	}

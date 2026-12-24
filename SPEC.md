@@ -1350,8 +1350,9 @@ current rule:
   signable, gets fresh nonce + 15-minute signable ttl, and
   fan-out (deck + phone) fires then — not at queue time. queue
   wait does not consume signable ttl; queued entries expire
-  after 4h waiting (intent expiry at the api remains separate
-  and bounds pickup). denial cooldown applies at signing time
+  after the configured queued ttl (default 4h); intent expiry
+  extends to the queue wait once claimed blocked/queued —
+  pickup deadline never kills a cap-blocked intent. denial cooldown applies at signing time
   as before; a queued proposal denied once signable follows the
   same ladder. queue order is fifo, no agent reordering, no
   priority flags. cancel removes a queued entry. every queued
@@ -1362,7 +1363,14 @@ current rule:
   ssh grant at cap (request_id is that grant's id) / the denied
   proposal behind a running cooldown (expires_at is the
   cooldown expiry).
-- ssh concurrency cap defaults to 1 live grant. an ssh proposal
+- ssh concurrency cap is a persistent configured setting,
+  default 3 live grants (oz dec 24: "cap permanently 3",
+  configurable in the infra panel — centralized settings:
+  cap, ssh ttl default/max, proposal expiry, queue max,
+  queued ttl; passkey-session-gated writes, agent applies +
+  audits + persists, no override ceremony for the standing
+  number). cap override remains for raises past the
+  configured cap. an ssh proposal
   reaching signable while the cap is full stays queued-head
   blocked (visible as blocked-on-cap, not signable) until a
   live grant ends or oz overrides. other kinds behind it wait
@@ -1405,8 +1413,10 @@ current rule:
   (admit id, max, expiry, approver), admission, cap return.
 
 agent slice built Dec 23, 2026 (v0.6.0-phase36-queue; defect
-fix v0.6.1-phase36-queue Dec 24, 2026, not installed on the
-Lenovo by this slice): fifo queue max 8 queued + 1 signable
+fix v0.6.2-phase36-queue Dec 24, 2026 (blocked-head
+queue_state derivation relay+page, approver ids in queue
+view, intent expiry extends while blocked, persistent
+settings cap default 3)): fifo queue max 8 queued + 1 signable
 across kinds (queued: no nonce/challenge, 4h wait expiry,
 promotion on resolve with fresh nonce + 15m signable ttl +
 grant clock rebuilt at promotion, denial cooldown gates

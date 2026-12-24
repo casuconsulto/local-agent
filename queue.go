@@ -252,7 +252,13 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 		if by != nil {
 			byView = by.view()
 		}
+		state := "queued"
+		if i == 0 && s.pending == nil && reason == blockedOnCap {
+			state = blockedOnCap
+		}
 		queued = append(queued, map[string]any{
+			"queue_state":    state,
+			"status":         state,
 			"request_id":     p.requestID,
 			"kind":           p.kind,
 			"purpose":        p.purpose(),
@@ -277,11 +283,12 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 		}
 	}
 	return map[string]any{
-		"max_live_ssh":    a.effectiveSSHCapLocked(now),
-		"live_ssh_grants": live,
-		"signable":        signable,
-		"queued":          queued,
-		"cap_override":    override,
+		"approver_credential_ids": s.approverCredentialIDsLocked(),
+		"max_live_ssh":            a.effectiveSSHCapLocked(now),
+		"live_ssh_grants":         live,
+		"signable":                signable,
+		"queued":                  queued,
+		"cap_override":            override,
 	}
 }
 
@@ -367,7 +374,7 @@ func (a *agent) blockedForLocked(i int, now time.Time) (string, *blockedBy) {
 func (a *agent) enqueueLocked(p *pendingProposal, now time.Time) (map[string]any, error) {
 	s := a.approve
 	p.queuedAt = now
-	p.queueExpiresAt = now.Add(queuedProposalTTL)
+	p.queueExpiresAt = now.Add(time.Duration(a.cfg.Settings.QueuedTTLSeconds) * time.Second)
 	if s.pending == nil && len(s.queue) == 0 && a.headBlockedReasonLocked(p, now) == "" {
 		if err := a.promoteLocked(p, now); err != nil {
 			return nil, err
@@ -376,7 +383,7 @@ func (a *agent) enqueueLocked(p *pendingProposal, now time.Time) (map[string]any
 		a.kickRelay()
 		return a.proposalViewLocked(p), nil
 	}
-	if len(s.queue) >= queueMaxQueued {
+	if len(s.queue) >= a.cfg.Settings.QueueMaxQueued {
 		return nil, fmt.Errorf("proposal queue full: %d queued + %d signable; cancel a queued proposal or wait for one to resolve",
 			len(s.queue), boolToInt(s.pending != nil))
 	}
@@ -482,7 +489,7 @@ func (a *agent) promoteLocked(p *pendingProposal, now time.Time) error {
 		return err
 	}
 	p.nonce = nonce
-	p.expiresAt = now.Add(proposalExpiry)
+	p.expiresAt = now.Add(time.Duration(a.cfg.Settings.ProposalExpirySeconds) * time.Second)
 	if p.kind == "update" {
 		p.expiresAt = p.update.ExpiresAt
 	}
@@ -539,7 +546,7 @@ func (a *agent) rebuildProposalLocked(p *pendingProposal, now time.Time) error {
 		p.update = &updateProposal{
 			Kind: "update", Action: "update", Changelog: req.Changelog,
 			CurrentVersion: a.currentVersion, ExeSHA256: req.ExeSHA256,
-			ExpiresAt: issued.Add(proposalExpiry), ID: p.requestID,
+			ExpiresAt: issued.Add(time.Duration(a.cfg.Settings.ProposalExpirySeconds) * time.Second), ID: p.requestID,
 			IssuedAt: issued, IssuedBy: "oz-phone-passkey",
 			NodeID: a.cfg.NodeName, Rollback: req.Rollback,
 			URL: req.URL, Version: req.Version, ZipSHA256: req.ZipSHA256,
@@ -613,7 +620,7 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 		// attention on this one; the 4h clock restarts rather
 		// than expiring it under him.
 		p.queuedAt = now
-		p.queueExpiresAt = now.Add(queuedProposalTTL)
+		p.queueExpiresAt = now.Add(time.Duration(a.cfg.Settings.QueuedTTLSeconds) * time.Second)
 		s.queue = append([]*pendingProposal{p}, s.queue...)
 		a.audit.append(auditEntry{
 			Event: "proposal_demoted", Caller: "local-agent", Result: "ok",

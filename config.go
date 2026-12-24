@@ -71,15 +71,72 @@ type config struct {
 	// service; empty = sync setup absent, ssh unavailable.
 	SSHTrustedFile string `json:"ssh_trusted_file,omitempty"`
 	SSHDPath       string `json:"ssh_sshd_path,omitempty"`
+	// Settings: persistent operator settings (oz dec 24, infra
+	// panel centralized). zero = defaults in applyDefaults.
+	Settings agentSettings `json:"settings,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
 	configDir  string
 }
 
+// agentSettings are the persistent, infra-panel-configurable
+// limits (oz dec 24). security-relevant changes arrive only via
+// the passkey-session-gated relay settings endpoint or local
+// config edit; agent applies + audits + persists them.
+type agentSettings struct {
+	MaxLiveSSH            int    `json:"max_live_ssh,omitempty"`
+	SSHTTLDefaultSeconds  int64  `json:"ssh_ttl_default_seconds,omitempty"`
+	SSHTTLMaxSeconds      int64  `json:"ssh_ttl_max_seconds,omitempty"`
+	ProposalExpirySeconds int64  `json:"proposal_expiry_seconds,omitempty"`
+	QueueMaxQueued        int    `json:"queue_max_queued,omitempty"`
+	QueuedTTLSeconds      int64  `json:"queued_ttl_seconds,omitempty"`
+	UpdatedAt             string `json:"updated_at,omitempty"`
+}
+
+func (s *agentSettings) applyDefaults() {
+	if s.MaxLiveSSH == 0 {
+		s.MaxLiveSSH = 3
+	}
+	if s.SSHTTLDefaultSeconds == 0 {
+		s.SSHTTLDefaultSeconds = 3600
+	}
+	if s.SSHTTLMaxSeconds == 0 {
+		s.SSHTTLMaxSeconds = 14400
+	}
+	if s.ProposalExpirySeconds == 0 {
+		s.ProposalExpirySeconds = 900
+	}
+	if s.QueueMaxQueued == 0 {
+		s.QueueMaxQueued = 8
+	}
+	if s.QueuedTTLSeconds == 0 {
+		s.QueuedTTLSeconds = 14400
+	}
+}
+func (s agentSettings) validate() error {
+	if s.MaxLiveSSH < 1 || s.MaxLiveSSH > 4 {
+		return errors.New("settings.max_live_ssh out of range (1..4)")
+	}
+	if s.SSHTTLDefaultSeconds < 60 || s.SSHTTLMaxSeconds < s.SSHTTLDefaultSeconds || s.SSHTTLMaxSeconds > 14400 {
+		return errors.New("settings ssh ttl invalid")
+	}
+	if s.ProposalExpirySeconds < 60 || s.ProposalExpirySeconds > 3600 {
+		return errors.New("settings.proposal_expiry_seconds out of range")
+	}
+	if s.QueueMaxQueued < 1 || s.QueueMaxQueued > 32 {
+		return errors.New("settings.queue_max_queued out of range")
+	}
+	if s.QueuedTTLSeconds < 300 || s.QueuedTTLSeconds > 86400 {
+		return errors.New("settings.queued_ttl_seconds out of range")
+	}
+	return nil
+}
+
 const defaultPort = 47832
 
 func (c *config) applyDefaults() {
+	c.Settings.applyDefaults()
 	if c.Port == 0 {
 		c.Port = defaultPort
 	}
@@ -182,6 +239,9 @@ func (c *config) validate() error {
 	}
 	if c.SSHDPath != "" && !filepath.IsAbs(expandPath(c.SSHDPath)) {
 		return fmt.Errorf("ssh_sshd_path %q is not absolute", c.SSHDPath)
+	}
+	if err := c.Settings.validate(); err != nil {
+		return err
 	}
 	for _, r := range c.AllowRoots {
 		if !filepath.IsAbs(expandPath(r)) {

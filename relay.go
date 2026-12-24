@@ -497,6 +497,7 @@ func (r *relayClient) cycle() {
 	r.lastCycle = time.Now()
 	r.mu.Unlock()
 	a := r.agent
+	r.syncSettings()
 	work := a.snapshotRelayWork()
 	var firstErr error
 	note := func(err error) {
@@ -664,6 +665,8 @@ type trackedIntent struct {
 	claimStatus       string // pending | queued | blocked at claim time
 	queuePosition     int
 	blockedReason     string
+	blockedBy         any
+	queueExpiresAt    time.Time
 	completionPending bool
 	completionStatus  string
 	completionDetail  string
@@ -720,6 +723,9 @@ func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) boo
 		"queue_state":         map[string]string{"blocked": "blocked-on-cap", "queued": "queued", "pending": "admitted"}[t.claimStatus],
 		"queue_position":      t.queuePosition,
 		"blocked_reason":      t.blockedReason,
+		"blocked_by":          t.blockedBy,
+		"queue_expires_at":    t.queueExpiresAt.UTC().Format(time.RFC3339),
+		"node_id":             r.agent.cfg.NodeName,
 	})
 	if err != nil {
 		note(fmt.Errorf("claim intent %s: %w", t.intentID, err))
@@ -1205,6 +1211,10 @@ func (r *relayClient) processIntents(note func(error)) {
 			t.queuePosition = pos
 		}
 		t.blockedReason, _ = view["blocked_reason"].(string)
+		t.blockedBy = view["blocked_by"]
+		if qe, ok := view["queued_expires_at"].(string); ok {
+			t.queueExpiresAt, _ = time.Parse(time.RFC3339, qe)
+		}
 		if expires, ok := view["expires_at"].(string); ok {
 			t.proposalExpiresAt, _ = time.Parse(time.RFC3339, expires)
 		} else if expires, ok := view["queued_expires_at"].(string); ok {
@@ -1241,4 +1251,37 @@ prune:
 			}
 		}
 	}
+}
+
+// syncSettings pulls persistent operator settings (oz dec 24,
+// infra panel) from the relay, applies + audits + persists on
+// change. relay is untrusted for authority: values are bounded
+// by agentSettings.validate, and the write endpoint is
+// passkey-session gated relay-side.
+func (r *relayClient) syncSettings() {
+	a := r.agent
+	status, data, err := r.do(http.MethodGet,
+		relayPathPrefix+"/settings/"+url.PathEscape(a.cfg.NodeName), nil)
+	if err != nil || status/100 != 2 {
+		return
+	}
+	var body struct {
+		Settings  agentSettings `json:"settings"`
+		UpdatedAt string        `json:"updated_at"`
+	}
+	if json.Unmarshal(data, &body) != nil {
+		return
+	}
+	body.Settings.UpdatedAt = body.UpdatedAt
+	body.Settings.applyDefaults()
+	if body.Settings.validate() != nil || body.Settings == a.cfg.Settings {
+		return
+	}
+	a.cfg.Settings = body.Settings
+	a.audit.append(auditEntry{
+		Event: "settings_applied", Caller: "infra-panel", Result: "ok",
+		Reason: fmt.Sprintf("persistent settings applied: max_live_ssh %d", body.Settings.MaxLiveSSH),
+		Args:   map[string]any{"settings": body.Settings},
+	})
+	a.promoteQueue()
 }

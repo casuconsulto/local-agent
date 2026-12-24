@@ -512,13 +512,21 @@ func (a *agent) clearSSHCapOverride() {
 }
 
 // sshEffectiveCap is the live-grant cap right now.
+func (a *agent) sshEffectiveCapLocked(now time.Time) int {
+	capNow := a.cfg.Settings.MaxLiveSSH
+	if capNow < 1 {
+		capNow = sshCapDefault
+	}
+	if a.ssh.capMax > capNow && now.Before(a.ssh.capExpires) {
+		return a.ssh.capMax
+	}
+	return capNow
+}
+
 func (a *agent) sshEffectiveCap(now time.Time) int {
 	a.ssh.mu.Lock()
 	defer a.ssh.mu.Unlock()
-	if a.ssh.capMax >= 2 && now.Before(a.ssh.capExpires) {
-		return a.ssh.capMax
-	}
-	return sshCapDefault
+	return a.sshEffectiveCapLocked(now)
 }
 
 // liveSSHGrants returns live grants oldest first, expiring any
@@ -595,10 +603,7 @@ func (a *agent) issueSSHGrant(g *sshGrant, caller string, extra map[string]any) 
 				return fmt.Errorf("ssh grant %s is already live with key %s; one grant per ephemeral key (generate a fresh keypair per grant)", live.ID, g.fingerprint())
 			}
 		}
-		capNow := sshCapDefault
-		if a.ssh.capMax >= 2 && time.Now().Before(a.ssh.capExpires) {
-			capNow = a.ssh.capMax
-		}
+		capNow := a.sshEffectiveCapLocked(time.Now())
 		if len(a.ssh.grants) >= capNow {
 			return fmt.Errorf("ssh concurrency cap reached: %d live ssh grant(s), cap %d; revoke one, wait, or oz signs a cap override from the queue view", len(a.ssh.grants), capNow)
 		}
@@ -613,10 +618,7 @@ func (a *agent) issueSSHGrant(g *sshGrant, caller string, extra map[string]any) 
 	a.ssh.mu.Lock()
 	// re-check under the lock: a concurrent issuance may have
 	// taken the last cap slot while the line was written.
-	capNow := sshCapDefault
-	if a.ssh.capMax >= 2 && time.Now().Before(a.ssh.capExpires) {
-		capNow = a.ssh.capMax
-	}
+	capNow := a.sshEffectiveCapLocked(time.Now())
 	overCap := len(a.ssh.grants) >= capNow
 	dupFP := false
 	for _, live := range a.ssh.grants {
