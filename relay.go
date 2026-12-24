@@ -715,18 +715,29 @@ func (r *relayClient) trackedIntents() []*trackedIntent {
 // intent. identical body every retry; relay-side idempotent.
 func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) bool {
 	path := relayPathPrefix + "/intents/" + url.PathEscape(t.intentID) + "/claim"
-	status, _, err := r.do(http.MethodPost, path, map[string]any{
+	// omit zero queue fields: a signable claim has no queue
+	// position/wait, and sending 0 + zero-time wedged every
+	// claim at relay 400 (oz dec 24, intents read unclaimed
+	// with no approval_url while grants were already live).
+	body := map[string]any{
 		"request_id":          t.requestID,
 		"approval_url":        t.approvalURL,
 		"proposal_expires_at": t.proposalExpiresAt.UTC().Format(time.RFC3339),
 		"status":              t.claimStatus,
 		"queue_state":         map[string]string{"blocked": "blocked-on-cap", "queued": "queued", "pending": "admitted"}[t.claimStatus],
-		"queue_position":      t.queuePosition,
-		"blocked_reason":      t.blockedReason,
 		"blocked_by":          t.blockedBy,
-		"queue_expires_at":    t.queueExpiresAt.UTC().Format(time.RFC3339),
 		"node_id":             r.agent.cfg.NodeName,
-	})
+	}
+	if t.queuePosition >= 1 {
+		body["queue_position"] = t.queuePosition
+	}
+	if t.blockedReason != "" {
+		body["blocked_reason"] = t.blockedReason
+	}
+	if !t.queueExpiresAt.IsZero() {
+		body["queue_expires_at"] = t.queueExpiresAt.UTC().Format(time.RFC3339)
+	}
+	status, _, err := r.do(http.MethodPost, path, body)
 	if err != nil {
 		note(fmt.Errorf("claim intent %s: %w", t.intentID, err))
 		return false
@@ -853,12 +864,11 @@ func (r *relayClient) retryTrackedIntents(note func(error)) {
 			continue
 		}
 		if t.claimPending {
-			// a failed claim retries next cycle; a landed claim
-			// falls through so an already-resolved proposal (oz
-			// answered faster than the claim acked) completes now.
-			if !r.attemptIntentClaim(t, note) {
-				continue
-			}
+			// a failed claim retries next cycle, but never
+			// wedges completion: a resolved proposal completes
+			// even while its claim keeps failing (dec 24 claim
+			// 400s hid approved grants behind queued intents).
+			r.attemptIntentClaim(t, note)
 		}
 		if t.requestID == "" {
 			continue // deferred pickup only; the queue scan re-attempts

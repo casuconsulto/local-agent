@@ -191,6 +191,14 @@ func TestRelayIntentClaimApproveCompleteNoAutoRun(t *testing.T) {
 		claim["proposal_expires_at"] == "" {
 		t.Fatalf("claim body: %v", claim)
 	}
+	// signable claim carries no queue position/wait: zero
+	// values wedged relay claims at 400 (oz dec 24).
+	if _, ok := claim["queue_position"]; ok {
+		t.Fatalf("signable claim queue_position present: %v", claim)
+	}
+	if _, ok := claim["queue_expires_at"]; ok {
+		t.Fatalf("signable claim queue_expires_at present: %v", claim)
+	}
 	pending := rig.agent.approve.pending
 	if pending == nil || pending.requestID != requestID || pending.intentID != "intent-approve" {
 		t.Fatalf("pending after claim: %+v", pending)
