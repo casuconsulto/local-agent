@@ -4,7 +4,9 @@ a gated agent that runs on the machine owner's own computer and lets
 an ai agent inspect it — read-only by default. write, exec, and ssh
 access exist only under short-lived, narrowly-scoped **grants** that
 the owner issues locally or approves from their phone with a passkey
-signature. the ai cannot escalate itself: it can propose an exact
+signature (a passkey is a device-held cryptographic credential,
+approved with biometrics or a device pin; the private key never
+leaves the phone). the ai cannot escalate itself: it can propose an exact
 scope, and only the owner's signature (or a local command) turns a
 proposal into access.
 
@@ -114,7 +116,8 @@ local-agent revoke <grant-id>
 local-agent revoke-all
 ```
 
-grants name verbs separately, path scopes inside the configured
+grants name verbs separately (`C` create, `U` update, `D` delete —
+reads need no grant), path scopes inside the configured
 allow roots, optional tool narrowing, an expiry (30m default, 60m
 hard max for file grants), and a reason. they live in memory only:
 expiry, revocation, and service restart all return the agent to
