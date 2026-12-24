@@ -217,13 +217,23 @@ func saveApprovers(path string, approvers []*approver) error {
 
 type pendingProposal struct {
 	requestID string
-	kind      string // "grant" | "update" | "exec" | "ssh" (phase 3.5): one pending slot across kinds
+	kind      string // "grant" | "update" | "exec" | "ssh" (phase 3.5)
 	grant     *grant // provisional: issued only if oz signs this scope (or a narrowing)
 	update    *updateProposal
 	exec      *execGrant
 	ssh       *sshGrant
-	nonce     []byte
-	expiresAt time.Time
+	// stored requests, rebuilt at promotion so queue wait
+	// consumes neither grant ttl nor signable ttl (queue.go).
+	grantReq  *grantRequest
+	updateReq *updateRequest
+	execReq   *execRequest
+	sshReq    *sshRequest
+	// nonce/expiresAt exist only while signable. a queued
+	// proposal carries neither (queue.go).
+	nonce          []byte
+	expiresAt      time.Time
+	queuedAt       time.Time
+	queueExpiresAt time.Time
 	// intentID is set when this proposal originated as an api exec
 	// intent picked up outbound from the relay (relay.go), empty for
 	// inbound proposal tools. it is routing bookkeeping only: it is
@@ -300,18 +310,22 @@ type enrollmentSession struct {
 }
 
 type approveState struct {
-	mu            sync.Mutex
-	now           func() time.Time
-	pending       *pendingProposal
-	outcome       *proposalOutcome
-	cooldownUntil time.Time
-	denialTimes   []time.Time // signed denials inside denialLadderWindow
-	proposeTimes  []time.Time
-	enrollment    *enrollmentSession
-	approvers     []*approver
-	approversPath string
-	loadErr       error
-	burnedNonces  map[string]time.Time // revoke-all nonces, freshness-pruned
+	mu                sync.Mutex
+	now               func() time.Time
+	pending           *pendingProposal   // the one signable proposal, across kinds
+	queue             []*pendingProposal // fifo, max 8, no nonces (queue.go)
+	override          *capOverrideState  // live ssh cap override, if any
+	burnedOverrideIDs map[string]time.Time
+	outcome           *proposalOutcome
+	outcomes          map[string]*proposalOutcome // by request_id, bounded
+	cooldownUntil     time.Time
+	denialTimes       []time.Time // signed denials inside denialLadderWindow
+	proposeTimes      []time.Time
+	enrollment        *enrollmentSession
+	approvers         []*approver
+	approversPath     string
+	loadErr           error
+	burnedNonces      map[string]time.Time // revoke-all nonces, freshness-pruned
 	// intentOutcomes retains outcomes for api-intent proposals by
 	// request_id until the relay completion is acked, so a later
 	// proposal overwriting the single latest-outcome slot cannot
@@ -378,6 +392,20 @@ func (s *approveState) approverCredentialIDsLocked() []string {
 // completion lands (relay.go forgets it then).
 func (s *approveState) setOutcomeLocked(o *proposalOutcome) {
 	s.outcome = o
+	if s.outcomes == nil {
+		s.outcomes = map[string]*proposalOutcome{}
+	}
+	s.outcomes[o.requestID] = o
+	for len(s.outcomes) > 128 {
+		var oldestID string
+		var oldestAt time.Time
+		for id, kept := range s.outcomes {
+			if oldestID == "" || kept.at.Before(oldestAt) {
+				oldestID, oldestAt = id, kept.at
+			}
+		}
+		delete(s.outcomes, oldestID)
+	}
 	if o.intentID == "" {
 		return
 	}
@@ -407,7 +435,7 @@ func (a *agent) intentProposalOutcome(requestID string) *proposalOutcome {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a.expirePendingLocked(s.now())
+	a.promoteQueueLocked(s.now())
 	if o := s.intentOutcomes[requestID]; o != nil {
 		cp := *o
 		return &cp
@@ -428,21 +456,23 @@ func (a *agent) forgetIntentOutcome(requestID string) {
 	delete(s.intentOutcomes, requestID)
 }
 
-// hasPendingProposal reports whether the single pending slot is
-// occupied (expiring a lapsed proposal first). intent pickup leaves
-// the queue untouched while this is true.
-func (a *agent) hasPendingProposal() bool {
+// proposalQueueFull reports whether a new proposal could not
+// even queue (8 queued; a signable proposal does not block
+// queueing). intent pickup leaves intents at the api while the
+// queue is full, and claims into the queue otherwise.
+func (a *agent) proposalQueueFull() bool {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a.expirePendingLocked(s.now())
-	return s.pending != nil
+	a.promoteQueueLocked(s.now())
+	return len(s.queue) >= queueMaxQueued
 }
 
-// expirePendingLocked records a lapsed pending proposal as expired.
-// expiry is a denial by silence: R stays untouched, no cooldown (oz
-// never said no; he just was not there).
-func (a *agent) expirePendingLocked(now time.Time) {
+// expireSignableLocked records a lapsed signable proposal as
+// expired. expiry is a denial by silence: R stays untouched, no
+// cooldown (oz never said no; he just was not there). promotion
+// of the queue head is promoteQueueLocked's job (queue.go).
+func (a *agent) expireSignableLocked(now time.Time) {
 	s := a.approve
 	if s.pending == nil || now.Before(s.pending.expiresAt) {
 		return
@@ -459,6 +489,7 @@ func (a *agent) expirePendingLocked(now time.Time) {
 		Reason: "proposal expired unanswered: " + p.summary(),
 		Args:   map[string]any{"kind": p.kind, "request_id": p.requestID, "canonical_hash": p.canonicalHash()},
 	})
+	a.noteAdmittedResolvedLocked(p.requestID, false, now)
 }
 
 func randomBytes(n int) ([]byte, error) {
@@ -487,13 +518,13 @@ func newRequestID(now time.Time) (string, error) {
 // here so a lapsed pending never blocks a fresh proposal.
 func (a *agent) proposeGateLocked(now time.Time) error {
 	s := a.approve
-	a.expirePendingLocked(now)
+	a.promoteQueueLocked(now)
 	if s.loadErr != nil {
 		return fmt.Errorf("approvers store unreadable (%v); phone approval fails closed", s.loadErr)
 	}
-	if s.pending != nil {
-		return fmt.Errorf("%s proposal %s is already pending until %s; one pending request at a time across grant, update, exec, and ssh",
-			s.pending.kind, s.pending.requestID, s.pending.expiresAt.UTC().Format(time.RFC3339))
+	if len(s.queue) >= queueMaxQueued {
+		return fmt.Errorf("proposal queue full: %d queued + %d signable across grant, update, exec, and ssh; cancel a queued proposal or wait",
+			len(s.queue), boolToInt(s.pending != nil))
 	}
 	if now.Before(s.cooldownUntil) {
 		return fmt.Errorf("denial cooldown until %s; oz said no, ask again later",
@@ -535,17 +566,13 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 	if err != nil {
 		return refuse(fmt.Errorf("proposal refused by hard caps: %w", err))
 	}
-	nonce, err := randomBytes(16) // 128-bit, single use
-	if err != nil {
-		return refuse(err)
-	}
 	requestID, err := newRequestID(now)
 	if err != nil {
 		return refuse(err)
 	}
+	reqCopy := req
 	p := &pendingProposal{
-		requestID: requestID, kind: "grant", grant: g, nonce: nonce,
-		expiresAt: now.Add(proposalExpiry),
+		requestID: requestID, kind: "grant", grant: g, grantReq: &reqCopy,
 	}
 	if err := a.audit.append(auditEntry{
 		Event: "proposal_created", Caller: a.cfg.TokenID, Result: "ok",
@@ -553,31 +580,45 @@ func (a *agent) proposeGrant(req grantRequest) (map[string]any, error) {
 		Args: map[string]any{
 			"kind": "grant", "request_id": requestID, "canonical_hash": g.canonicalHash(),
 			"verbs": strings.Join(g.Verbs, ""), "paths": strings.Join(g.Paths, ","),
-			"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
-			"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
 		},
 	}); err != nil {
 		return nil, errors.New("audit log unwritable; proposal refused (fail closed)")
 	}
-	s.pending = p
+	view, err := a.enqueueLocked(p, now)
+	if err != nil {
+		return refuse(err)
+	}
 	s.proposeTimes = append(s.proposeTimes, now)
-	a.kickRelay()
-	return a.proposalViewLocked(p), nil
+	return view, nil
 }
 
 // proposalViewLocked is what grant_propose returns and the relay payload
 // carries: everything the approval page needs to render the exact scope
 // and compute the challenge, nothing that can mint approval by itself.
 func (a *agent) proposalViewLocked(p *pendingProposal) map[string]any {
-	if p.kind == "update" {
-		return a.updateProposalViewLocked(p)
+	var view map[string]any
+	switch p.kind {
+	case "update":
+		view = a.updateProposalViewLocked(p)
+	case "exec":
+		view = a.execProposalViewLocked(p)
+	case "ssh":
+		view = a.sshProposalViewLocked(p)
+	default:
+		view = a.grantProposalViewLocked(p)
 	}
-	if p.kind == "exec" {
-		return a.execProposalViewLocked(p)
-	}
-	if p.kind == "ssh" {
-		return a.sshProposalViewLocked(p)
-	}
+	// queue state rides every signable payload (phase 3.6): the
+	// approve page queue view renders live ssh grants, queued
+	// proposals with position + blocked reason, and the cap
+	// (with override expiry) from these three fields.
+	now := a.approve.now()
+	view["title"] = p.title()
+	view["signable"] = true
+	view["queue"] = a.queueStateLocked(now)
+	return view
+}
+
+func (a *agent) grantProposalViewLocked(p *pendingProposal) map[string]any {
 	canonical := p.grant.canonicalBytes()
 	return map[string]any{
 		"status":             "pending",
@@ -609,12 +650,19 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a.expirePendingLocked(s.now())
+	now := s.now()
+	a.promoteQueueLocked(now)
+	queueState := func(out map[string]any) map[string]any {
+		out["queue"] = a.queueStateLocked(now)
+		return out
+	}
 	if s.pending != nil && (requestID == "" || requestID == s.pending.requestID) {
 		out := map[string]any{
 			"status":         "pending",
+			"signable":       true,
 			"kind":           s.pending.kind,
 			"request_id":     s.pending.requestID,
+			"title":          s.pending.title(),
 			"canonical_hash": s.pending.canonicalHash(),
 			"expires_at":     s.pending.expiresAt.UTC().Format(time.RFC3339),
 			"approval_url":   approvalOrigin + "/?request=" + s.pending.requestID,
@@ -640,54 +688,64 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 			out["intent_id"] = s.pending.intentID
 			out["source"] = "api-intent"
 		}
-		return out
+		return queueState(out)
 	}
-	if s.outcome != nil && (requestID == "" || requestID == s.outcome.requestID) {
+	for i, q := range s.queue {
+		if requestID == "" || requestID == q.requestID {
+			return queueState(a.queuedViewLocked(q, now))
+		}
+		_ = i
+	}
+	outcome := s.outcome
+	if requestID != "" {
+		outcome = s.outcomes[requestID]
+	}
+	if outcome != nil && (requestID == "" || requestID == outcome.requestID) {
 		out := map[string]any{
-			"status":         s.outcome.status,
-			"kind":           s.outcome.kind,
-			"request_id":     s.outcome.requestID,
-			"canonical_hash": s.outcome.canonicalHash,
-			"at":             s.outcome.at.UTC().Format(time.RFC3339),
+			"status":         outcome.status,
+			"kind":           outcome.kind,
+			"request_id":     outcome.requestID,
+			"canonical_hash": outcome.canonicalHash,
+			"at":             outcome.at.UTC().Format(time.RFC3339),
 		}
-		if s.outcome.version != "" {
-			out["version"] = s.outcome.version
+		if outcome.version != "" {
+			out["version"] = outcome.version
 		}
-		if s.outcome.detail != "" {
-			out["detail"] = s.outcome.detail
+		if outcome.detail != "" {
+			out["detail"] = outcome.detail
 		}
-		if s.outcome.denialText != "" {
-			out["denial_text"] = s.outcome.denialText
+		if outcome.denialText != "" {
+			out["denial_text"] = outcome.denialText
 		}
-		if s.outcome.grantID != "" {
-			out["grant_id"] = s.outcome.grantID
+		if outcome.grantID != "" {
+			out["grant_id"] = outcome.grantID
 		}
-		if s.outcome.keyName != "" {
-			out["key_name"] = s.outcome.keyName
+		if outcome.keyName != "" {
+			out["key_name"] = outcome.keyName
 		}
-		if s.outcome.intentID != "" {
-			out["intent_id"] = s.outcome.intentID
+		if outcome.intentID != "" {
+			out["intent_id"] = outcome.intentID
 			out["source"] = "api-intent"
 		}
 		// an approved update that has since swapped and restarted is
 		// answered by the markers even if this process still holds
 		// the pre-swap outcome (it cannot after a real swap; the
 		// marker check also covers the helper finishing first).
-		if s.outcome.kind == "update" && s.outcome.status == "approved" {
-			if m := a.updateMarkerStatus(s.outcome.requestID); m != nil {
+		if outcome.kind == "update" && outcome.status == "approved" {
+			if m := a.updateMarkerStatus(outcome.requestID); m != nil {
 				for k, v := range m {
 					out[k] = v
 				}
 			}
 		}
-		return out
+		return queueState(out)
 	}
 	if requestID != "" {
 		if m := a.updateMarkerStatus(requestID); m != nil {
-			return m
+			return queueState(m)
 		}
 	}
-	return map[string]any{"status": "unknown", "request_id": requestID}
+	return queueState(map[string]any{"status": "unknown", "request_id": requestID})
 }
 
 // --- signed messages ---
@@ -700,14 +758,15 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 type signedMessage struct {
 	Kind          string          `json:"kind"`
 	RequestID     string          `json:"request_id,omitempty"`
-	Proposal      *grant          `json:"proposal,omitempty"`    // approval: the signed scope
-	Update        *updateProposal `json:"update,omitempty"`      // update: the signed release
-	Exec          *execGrant      `json:"exec,omitempty"`        // exec approval: the signed allowlist
-	SSH           *sshGrant       `json:"ssh,omitempty"`         // ssh approval: the signed full-shell scope (phase 3.5)
-	DenialText    string          `json:"denial_text,omitempty"` // denial: oz's optional text
-	IssuedAt      string          `json:"issued_at,omitempty"`   // revoke_all
-	Nonce         string          `json:"nonce,omitempty"`       // revoke_all, base64url 128-bit
-	NodeID        string          `json:"node_id,omitempty"`     // revoke_all / enrollment echo
+	Proposal      *grant          `json:"proposal,omitempty"`     // approval: the signed scope
+	Update        *updateProposal `json:"update,omitempty"`       // update: the signed release
+	Exec          *execGrant      `json:"exec,omitempty"`         // exec approval: the signed allowlist
+	SSH           *sshGrant       `json:"ssh,omitempty"`          // ssh approval: the signed full-shell scope (phase 3.5)
+	CapOverride   *capOverride    `json:"cap_override,omitempty"` // cap_override: the signed override object (phase 3.6)
+	DenialText    string          `json:"denial_text,omitempty"`  // denial: oz's optional text
+	IssuedAt      string          `json:"issued_at,omitempty"`    // revoke_all / proposal_cancel
+	Nonce         string          `json:"nonce,omitempty"`        // revoke_all / cap_override / proposal_cancel, base64url 128-bit
+	NodeID        string          `json:"node_id,omitempty"`      // revoke_all / proposal_cancel / enrollment echo
 	EnrollmentID  string          `json:"enrollment_id,omitempty"`
 	Code          string          `json:"code,omitempty"` // enrollment one-time code
 	Attestation   *attestation    `json:"attestation,omitempty"`
@@ -721,6 +780,10 @@ func (a *agent) processSignedMessage(msg signedMessage, source string) (map[stri
 	switch msg.Kind {
 	case "approval", "denial":
 		return a.processProposalAnswer(msg, source)
+	case "cap_override":
+		return a.processCapOverride(msg, source)
+	case "proposal_cancel":
+		return a.processSignedCancel(msg, source)
 	case "revoke_all":
 		return a.processSignedRevokeAll(msg, source)
 	case "enrollment":
@@ -791,12 +854,32 @@ func (a *agent) checkSignCountLocked(ap *approver, count uint32) error {
 	return nil
 }
 
+// processProposalAnswer wraps the answer ceremony: whatever the
+// verdict, a resolved signable proposal promotes the queue head
+// (subject to denial cooldown / ssh cap) before the lock drops,
+// so the next proposal is signable — or visibly blocked —
+// immediately, and an admitted proposal's resolution ends or
+// arms its cap override (queue.go).
 func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[string]any, error) {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	result, err := a.processProposalAnswerLocked(msg, source)
 	now := s.now()
-	a.expirePendingLocked(now)
+	if outcome := s.outcomes[msg.RequestID]; outcome != nil {
+		a.noteAdmittedResolvedLocked(msg.RequestID, outcome.status == "approved", now)
+	}
+	a.promoteQueueLocked(now)
+	if result != nil {
+		result["queue"] = a.queueStateLocked(now)
+	}
+	return result, err
+}
+
+func (a *agent) processProposalAnswerLocked(msg signedMessage, source string) (map[string]any, error) {
+	s := a.approve
+	now := s.now()
+	a.promoteQueueLocked(now)
 	refuseUnburned := func(err error) (map[string]any, error) {
 		a.audit.append(auditEntry{
 			Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
@@ -855,13 +938,13 @@ func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[str
 	// request, and issues/downloads/runs nothing.
 	switch msg.Kind {
 	case "denial":
-		if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil || msg.SSH != nil {
+		if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil || msg.SSH != nil || msg.CapOverride != nil {
 			return burn("refused", errors.New("denial also carries an approval object; ambiguous kinds refuse"))
 		}
 		return a.applyDenialLocked(msg, p, ap, source, now, burn)
 	case "approval":
 		objects := 0
-		for _, present := range []bool{msg.Proposal != nil, msg.Update != nil, msg.Exec != nil, msg.SSH != nil} {
+		for _, present := range []bool{msg.Proposal != nil, msg.Update != nil, msg.Exec != nil, msg.SSH != nil, msg.CapOverride != nil} {
 			if present {
 				objects++
 			}
@@ -1030,7 +1113,7 @@ func (a *agent) applyApprovalLocked(msg signedMessage, p *pendingProposal, ap *a
 	if msg.Proposal == nil {
 		return burn("refused", errors.New("approval carries no signed proposal scope"))
 	}
-	if msg.Update != nil || msg.Exec != nil || msg.SSH != nil {
+	if msg.Update != nil || msg.Exec != nil || msg.SSH != nil || msg.CapOverride != nil {
 		return burn("refused", errors.New("grant approval also carries an update/exec/ssh object; ambiguous kinds refuse"))
 	}
 	signed := msg.Proposal
@@ -1173,24 +1256,14 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 		execIDs = append(execIDs, g.ID)
 	}
 	killedJobs := a.killAllExecJobs("revoke_all", "oz-phone-passkey")
-	// phase 3.5: revoke-all also ends the live ssh grant (key
-	// line removed, sessions killed); a revoke that left a full
-	// shell authorized would not be a revoke.
-	sshRevoked, _, _ := a.endSSHGrant("revoked", "oz-phone-passkey", "signed revoke-all from phone")
-	sshRevokedID := ""
-	if sshRevoked != nil {
-		sshRevokedID = sshRevoked.ID
-	}
-	cancelled := ""
-	if s.pending != nil {
-		cancelled = s.pending.requestID
-		s.setOutcomeLocked(&proposalOutcome{
-			requestID: cancelled, status: "revoked", kind: s.pending.kind, version: s.pending.version(),
-			detail: "pending proposal cancelled by signed revoke-all", intentID: s.pending.intentID,
-			canonicalHash: s.pending.canonicalHash(), at: now,
-		})
-		s.pending = nil
-	}
+	// phase 3.5/3.6: revoke-all ends every live ssh grant
+	// bluntly (key lines removed, all sshd sessions killed,
+	// audit names that scope), cancels the signable proposal
+	// and the whole queue, and ends any cap override.
+	sshRevokedIDs := a.endAllSSHGrants("revoked", "oz-phone-passkey", "signed revoke-all from phone (blunt: all sshd sessions)")
+	sshRevokedID := strings.Join(sshRevokedIDs, ",")
+	cancelledIDs := a.cancelAllProposalsLocked("oz-phone-passkey", "proposal cancelled by signed revoke-all", now)
+	cancelled := strings.Join(cancelledIDs, ",")
 	a.audit.append(auditEntry{
 		Event: "grant_revoke_all", Caller: "oz-phone-passkey", Result: "ok",
 		Reason: "signed revoke-all from phone",
@@ -1201,7 +1274,7 @@ func (a *agent) processSignedRevokeAll(msg signedMessage, source string) (map[st
 			"cancelled_request": cancelled, "assertion_hash": assertionHash(*msg.Assertion),
 		},
 	})
-	return map[string]any{"status": "revoked_all", "revoked": ids, "revoked_exec": execIDs, "killed_exec_jobs": killedJobs, "revoked_ssh": sshRevokedID, "cancelled_request": cancelled, "key_name": ap.Name}, nil
+	return map[string]any{"status": "revoked_all", "revoked": ids, "revoked_exec": execIDs, "killed_exec_jobs": killedJobs, "revoked_ssh": sshRevokedID, "revoked_ssh_ids": sshRevokedIDs, "cancelled_request": cancelled, "cancelled_requests": cancelledIDs, "key_name": ap.Name, "queue": a.queueStateLocked(now)}, nil
 }
 
 // --- enrollment ceremony ---

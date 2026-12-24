@@ -458,79 +458,182 @@ func (a *agent) removeSSHKeyLine(grantID string) (int, error) {
 	return removed, nil
 }
 
-// --- live grant store: one at a time, memory-only ---
+// --- live grant store: concurrent grants, memory-only ---
+//
+// phase 3.6: live ssh grants are a map by grant id, bounded by
+// the concurrency cap (default 1; oz's signed cap_override
+// raises it to 2..4 until expiry / cap return, queue.go). each
+// grant has its own key line, fingerprint, expiry, session-log
+// state, and audit arc. revoke/expiry are fingerprint-scoped:
+// key line removal always scoped to the grant id, session kill
+// targets sessions attributed to that fingerprint in the
+// openssh log (port-matched); where attribution is unavailable
+// the session is left running and the audit says so plainly.
+// blunt kill-all is reserved for signed/local revoke-all.
+
+type sshSessionState struct {
+	seenEvents   map[string]bool
+	seenConnects map[int]sshLogEvent // source port -> connect, this grant's fingerprint only
+	pollErr      string
+}
 
 type sshStore struct {
 	mu       sync.Mutex
-	live     *sshGrant
+	grants   map[string]*sshGrant
+	sessions map[string]*sshSessionState
 	clearErr string
-	// session-log polling state for the live grant: dedupe keys
-	// for audited events, seen connects by source port (disconnect
-	// lines carry no fingerprint), last poll error for once-per-
-	// state audit.
-	seenEvents   map[string]bool
-	seenConnects map[int]sshLogEvent
-	pollErr      string
+	// cap mirror of the approve-state override, kept under
+	// ssh.mu so issueSSHGrant can enforce the cap whether or
+	// not the caller holds the approve lock.
+	capMax     int
+	capExpires time.Time
 }
 
 func newSSHStore() *sshStore {
 	return &sshStore{
-		seenEvents:   map[string]bool{},
-		seenConnects: map[int]sshLogEvent{},
+		grants:   map[string]*sshGrant{},
+		sessions: map[string]*sshSessionState{},
 	}
 }
 
-// liveSSHGrant returns the live grant, expiring it first if its
-// window has closed (line removal + session kill + audit ride
-// along, so no caller can observe an expired grant as live).
-func (a *agent) liveSSHGrant() *sshGrant {
+// setSSHCapOverride mirrors a verified override into the store.
+func (a *agent) setSSHCapOverride(max int, expires time.Time) {
+	a.ssh.mu.Lock()
+	defer a.ssh.mu.Unlock()
+	a.ssh.capMax = max
+	a.ssh.capExpires = expires
+}
+
+func (a *agent) clearSSHCapOverride() {
+	a.ssh.mu.Lock()
+	defer a.ssh.mu.Unlock()
+	a.ssh.capMax = 0
+	a.ssh.capExpires = time.Time{}
+}
+
+// sshEffectiveCap is the live-grant cap right now.
+func (a *agent) sshEffectiveCap(now time.Time) int {
+	a.ssh.mu.Lock()
+	defer a.ssh.mu.Unlock()
+	if a.ssh.capMax >= 2 && now.Before(a.ssh.capExpires) {
+		return a.ssh.capMax
+	}
+	return sshCapDefault
+}
+
+// liveSSHGrants returns live grants oldest first, expiring any
+// whose window closed first (line removal + scoped session
+// kill + audit ride along, so no caller observes an expired
+// grant as live).
+func (a *agent) liveSSHGrants() []*sshGrant {
 	a.expireSSHIfNeeded(time.Now())
 	a.ssh.mu.Lock()
 	defer a.ssh.mu.Unlock()
-	return a.ssh.live
+	out := make([]*sshGrant, 0, len(a.ssh.grants))
+	for _, g := range a.ssh.grants {
+		out = append(out, g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].IssuedAt.Equal(out[j].IssuedAt) {
+			return out[i].IssuedAt.Before(out[j].IssuedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// liveSSHGrant is the oldest live grant, or nil. kept for
+// surfaces that only need existence (mode, tool exposure).
+func (a *agent) liveSSHGrant() *sshGrant {
+	grants := a.liveSSHGrants()
+	if len(grants) == 0 {
+		return nil
+	}
+	return grants[0]
 }
 
 func (a *agent) expireSSHIfNeeded(now time.Time) {
 	a.ssh.mu.Lock()
-	g := a.ssh.live
-	a.ssh.mu.Unlock()
-	if g == nil || !g.expired(now) {
-		return
+	var expired []string
+	for id, g := range a.ssh.grants {
+		if g.expired(now) {
+			expired = append(expired, id)
+		}
 	}
-	a.endSSHGrant("expired", "local-agent", "ssh grant ttl elapsed")
+	a.ssh.mu.Unlock()
+	sort.Strings(expired)
+	for _, id := range expired {
+		a.endSSHGrantByID(id, "expired", "local-agent", "ssh grant ttl elapsed", false)
+	}
+	if len(expired) > 0 {
+		// a freed cap slot may promote the blocked head; the
+		// caller may hold the approve lock (queue engine), so
+		// promotion is the caller's job there — promoteQueue
+		// here would deadlock. sweeper/tool paths call it.
+	}
 }
 
 // issueSSHGrant authorizes the key and stores the grant. fail
-// closed throughout: a second live grant refuses, an unavailable
-// sshd/managed file refuses, and an audit failure removes the
-// line again (an unaudited full shell does not exist).
+// closed throughout: over the concurrency cap refuses, a live
+// grant with the same fingerprint refuses (scoped revoke would
+// be ambiguous), an unavailable sshd/managed file refuses, and
+// an audit failure removes the line again (an unaudited full
+// shell does not exist).
 func (a *agent) issueSSHGrant(g *sshGrant, caller string, extra map[string]any) error {
 	a.expireSSHIfNeeded(time.Now())
 	if ok, why := a.sshAvailability(); !ok {
 		return fmt.Errorf("ssh unavailable: %s", why)
 	}
-	a.ssh.mu.Lock()
-	if a.ssh.live != nil {
-		live := a.ssh.live
-		a.ssh.mu.Unlock()
-		return fmt.Errorf("ssh grant %s is already live until %s; one live ssh grant at a time (revoke it or wait)", live.ID, live.ExpiresAt.UTC().Format(time.RFC3339))
+	check := func() error {
+		a.ssh.mu.Lock()
+		defer a.ssh.mu.Unlock()
+		if _, dup := a.ssh.grants[g.ID]; dup {
+			return fmt.Errorf("ssh grant %s is already live", g.ID)
+		}
+		for _, live := range a.ssh.grants {
+			if live.fingerprint() == g.fingerprint() {
+				return fmt.Errorf("ssh grant %s is already live with key %s; one grant per ephemeral key (generate a fresh keypair per grant)", live.ID, g.fingerprint())
+			}
+		}
+		capNow := sshCapDefault
+		if a.ssh.capMax >= 2 && time.Now().Before(a.ssh.capExpires) {
+			capNow = a.ssh.capMax
+		}
+		if len(a.ssh.grants) >= capNow {
+			return fmt.Errorf("ssh concurrency cap reached: %d live ssh grant(s), cap %d; revoke one, wait, or oz signs a cap override from the queue view", len(a.ssh.grants), capNow)
+		}
+		return nil
 	}
-	a.ssh.mu.Unlock()
+	if err := check(); err != nil {
+		return err
+	}
 	if err := a.appendSSHKeyLine(g); err != nil {
 		return err
 	}
 	a.ssh.mu.Lock()
-	if a.ssh.live != nil {
-		// lost a race with a concurrent issuance; take our line
-		// back out rather than run two shells.
+	// re-check under the lock: a concurrent issuance may have
+	// taken the last cap slot while the line was written.
+	capNow := sshCapDefault
+	if a.ssh.capMax >= 2 && time.Now().Before(a.ssh.capExpires) {
+		capNow = a.ssh.capMax
+	}
+	overCap := len(a.ssh.grants) >= capNow
+	dupFP := false
+	for _, live := range a.ssh.grants {
+		if live.fingerprint() == g.fingerprint() {
+			dupFP = true
+		}
+	}
+	if overCap || dupFP {
 		a.ssh.mu.Unlock()
 		a.removeSSHKeyLine(g.ID)
-		return errors.New("another ssh grant was issued concurrently; one live ssh grant at a time")
+		return errors.New("another ssh grant was issued concurrently and took the cap slot or key; refusing")
 	}
-	a.ssh.live = g
-	a.ssh.seenEvents = map[string]bool{}
-	a.ssh.seenConnects = map[int]sshLogEvent{}
-	a.ssh.pollErr = ""
+	a.ssh.grants[g.ID] = g
+	a.ssh.sessions[g.ID] = &sshSessionState{
+		seenEvents:   map[string]bool{},
+		seenConnects: map[int]sshLogEvent{},
+	}
 	a.ssh.mu.Unlock()
 	args := map[string]any{
 		"kind": "ssh", "canonical_hash": g.canonicalHash(),
@@ -546,9 +649,8 @@ func (a *agent) issueSSHGrant(g *sshGrant, caller string, extra map[string]any) 
 		Result: "ok", Reason: g.Reason, Args: args,
 	}); err != nil {
 		a.ssh.mu.Lock()
-		if a.ssh.live == g {
-			a.ssh.live = nil
-		}
+		delete(a.ssh.grants, g.ID)
+		delete(a.ssh.sessions, g.ID)
 		a.ssh.mu.Unlock()
 		a.removeSSHKeyLine(g.ID)
 		return errors.New("audit log unwritable; ssh grant refused and key line removed (fail closed)")
@@ -564,35 +666,41 @@ func (a *agent) issueSSHGrant(g *sshGrant, caller string, extra map[string]any) 
 }
 
 // sshKillResult is what session termination did, stated plainly
-// for the audit: attribution by fingerprint where the platform
-// log allows it, else all of the user's sshd sessions (break-
-// glass included), named as such.
+// for the audit: fingerprint-attributed (port-matched) for
+// scoped revoke/expiry, unattributed-left-running where no
+// session could be attributed, blunt all-user-sessions only
+// for revoke-all.
 type sshKillResult struct {
 	KilledPIDs  []int
 	Attribution string
 	Note        string
 }
 
-// endSSHGrant ends the live grant (revoke, expiry, revoke-all):
-// final session-log poll, key line removal, session kill, audit
-// for each. narrowing always proceeds even if a step errors; the
-// errors land in the audit and the return value. nil grant (none
-// live) is a no-op.
-func (a *agent) endSSHGrant(cause, caller, reason string) (*sshGrant, sshKillResult, error) {
+// endSSHGrantByID ends one live grant (revoke, expiry): final
+// session-log poll, scoped key line removal, session kill
+// (scoped unless blunt), audit for each. narrowing always
+// proceeds even if a step errors. nil grant (not live) is a
+// no-op. does not promote the queue: callers not holding the
+// approve lock call promoteQueue after.
+func (a *agent) endSSHGrantByID(id, cause, caller, reason string, blunt bool) (*sshGrant, sshKillResult, error) {
 	a.ssh.mu.Lock()
-	g := a.ssh.live
+	g := a.ssh.grants[id]
 	if g != nil {
-		a.ssh.live = nil
+		delete(a.ssh.grants, id)
 	}
 	a.ssh.mu.Unlock()
 	if g == nil {
 		return nil, sshKillResult{}, nil
 	}
 	// last look at the session log before the kill, so connects
-	// since the previous poll are audited under this grant.
+	// since the previous poll are audited under this grant and
+	// their ports attribute the kill.
 	a.pollSSHLogOnce(g)
 	removed, removeErr := a.removeSSHKeyLine(g.ID)
-	kill, killErr := a.killSSHSessions(g)
+	kill, killErr := a.killSSHSessions(g, blunt)
+	a.ssh.mu.Lock()
+	delete(a.ssh.sessions, g.ID)
+	a.ssh.mu.Unlock()
 	event := "ssh_grant_revoked"
 	if cause == "expired" {
 		event = "ssh_grant_expired"
@@ -639,11 +747,53 @@ func (a *agent) endSSHGrant(cause, caller, reason string) (*sshGrant, sshKillRes
 	return g, kill, killErr
 }
 
-func (a *agent) killSSHSessions(g *sshGrant) (sshKillResult, error) {
-	if a.sshKillHook != nil {
-		return a.sshKillHook(g.User, g.fingerprint())
+// endAllSSHGrants ends every live grant bluntly (revoke-all):
+// every key line removed, all of the user's sshd sessions
+// killed, audit names that scope. returns ended grant ids.
+func (a *agent) endAllSSHGrants(cause, caller, reason string) []string {
+	grants := a.liveSSHGrants()
+	ids := []string{}
+	for _, g := range grants {
+		// blunt kill on the first grant ends every session;
+		// later grants still get line removal + audit, and
+		// their kill pass finds nothing left.
+		ended, _, _ := a.endSSHGrantByID(g.ID, cause, caller, reason, true)
+		if ended != nil {
+			ids = append(ids, ended.ID)
+		}
 	}
-	return platformKillSSHSessions(g.User, g.fingerprint())
+	return ids
+}
+
+// killSSHSessions terminates sessions for one grant. blunt
+// (revoke-all only) kills all the user's sshd sessions.
+// scoped kills only sessions attributed to this grant's
+// fingerprint in the openssh log, port-matched to processes;
+// with no attributed connect, sessions are left running and
+// the note says so plainly.
+func (a *agent) killSSHSessions(g *sshGrant, blunt bool) (sshKillResult, error) {
+	a.ssh.mu.Lock()
+	var ports []int
+	if st := a.ssh.sessions[g.ID]; st != nil {
+		for port := range st.seenConnects {
+			ports = append(ports, port)
+		}
+	}
+	a.ssh.mu.Unlock()
+	sort.Ints(ports)
+	if a.sshKillHook != nil {
+		return a.sshKillHook(g, blunt, ports)
+	}
+	if blunt {
+		return platformKillSSHSessions(g.User, g.fingerprint())
+	}
+	if len(ports) == 0 {
+		return sshKillResult{
+			Attribution: "unattributed-left-running",
+			Note:        fmt.Sprintf("no sshd session attributed to key %s in the openssh log; sessions left running (scoped revoke does not kill unattributed sessions; revoke-all is the blunt instrument)", g.fingerprint()),
+		}, nil
+	}
+	return platformKillSSHSessionsByPorts(g.User, g.fingerprint(), ports)
 }
 
 // --- session audit polling ---
@@ -720,8 +870,11 @@ func (a *agent) pollSSHLogOnce(g *sshGrant) {
 	}
 	if err != nil {
 		a.ssh.mu.Lock()
-		changed := a.ssh.pollErr != err.Error()
-		a.ssh.pollErr = err.Error()
+		st := a.ssh.sessions[g.ID]
+		changed := st == nil || st.pollErr != err.Error()
+		if st != nil {
+			st.pollErr = err.Error()
+		}
 		a.ssh.mu.Unlock()
 		if changed {
 			a.audit.append(auditEntry{
@@ -733,30 +886,37 @@ func (a *agent) pollSSHLogOnce(g *sshGrant) {
 		return
 	}
 	a.ssh.mu.Lock()
-	a.ssh.pollErr = ""
+	if st := a.ssh.sessions[g.ID]; st != nil {
+		st.pollErr = ""
+	}
 	a.ssh.mu.Unlock()
 	sort.Slice(events, func(i, j int) bool { return events[i].At.Before(events[j].At) })
 	for _, ev := range events {
 		key := fmt.Sprintf("%s|%d|%s|%s", ev.Kind, ev.Port, ev.Source, ev.At.UTC().Format(time.RFC3339Nano))
 		a.ssh.mu.Lock()
-		if a.ssh.seenEvents[key] {
+		st := a.ssh.sessions[g.ID]
+		if st == nil {
+			st = &sshSessionState{seenEvents: map[string]bool{}, seenConnects: map[int]sshLogEvent{}}
+			a.ssh.sessions[g.ID] = st
+		}
+		if st.seenEvents[key] {
 			a.ssh.mu.Unlock()
 			continue
 		}
-		a.ssh.seenEvents[key] = true
+		st.seenEvents[key] = true
 		if ev.Kind == "connect" {
 			if ev.Fingerprint == g.fingerprint() && ev.User == g.User {
-				a.ssh.seenConnects[ev.Port] = ev
+				st.seenConnects[ev.Port] = ev
 			} else {
 				a.ssh.mu.Unlock()
 				continue // someone else's key/session; not this grant
 			}
 		} else {
-			if _, seen := a.ssh.seenConnects[ev.Port]; !seen {
+			if _, seen := st.seenConnects[ev.Port]; !seen {
 				a.ssh.mu.Unlock()
 				continue // disconnect we cannot attribute to this grant
 			}
-			delete(a.ssh.seenConnects, ev.Port)
+			delete(st.seenConnects, ev.Port)
 		}
 		a.ssh.mu.Unlock()
 		event := "ssh_session_connected"
@@ -795,8 +955,12 @@ func (a *agent) startSSHSweeper() func() {
 			case <-ticker.C:
 				tick++
 				a.expireSSHIfNeeded(time.Now())
+				// freed cap slots, ended cooldowns, and lapsed
+				// overrides promote/demote the queue head here
+				// even when nobody is polling status.
+				a.promoteQueue()
 				if tick%3 == 0 {
-					if g := a.liveSSHGrant(); g != nil {
+					for _, g := range a.liveSSHGrants() {
 						a.pollSSHLogOnce(g)
 					}
 				}
@@ -860,36 +1024,46 @@ func (a *agent) proposeSSHOrigin(req sshRequest, intentID string) (map[string]an
 		}
 		return refuse(fmt.Errorf("ssh proposal refused by hard caps: %w", err), false)
 	}
-	// availability + one-live-grant are transient for intents:
-	// sshd setup or a running grant can clear inside the intent
-	// window, and the caps verdict above already stands.
+	// availability is transient for intents: sshd setup can
+	// clear inside the intent window. a full ssh cap is NOT a
+	// refusal anymore (phase 3.6): the proposal queues and
+	// stays blocked-on-cap at the head until a grant ends or
+	// oz signs a cap override.
 	if ok, why := a.sshAvailability(); !ok {
 		return refuse(fmt.Errorf("ssh unavailable: %s", why), true)
 	}
-	if live := a.liveSSHGrant(); live != nil {
-		return refuse(fmt.Errorf("ssh grant %s is already live until %s; one live ssh grant at a time (revoke it or wait)", live.ID, live.ExpiresAt.UTC().Format(time.RFC3339)), true)
+	// one grant per ephemeral key: a fingerprint already live,
+	// signable, or queued would make scoped revoke ambiguous.
+	for _, live := range a.liveSSHGrants() {
+		if live.fingerprint() == g.fingerprint() {
+			return refuse(fmt.Errorf("ssh key %s is already live under grant %s; generate a fresh keypair per grant", g.fingerprint(), live.ID), false)
+		}
 	}
-	nonce, err := randomBytes(16)
-	if err != nil {
-		return refuse(err, true)
+	others := append([]*pendingProposal{}, s.queue...)
+	if s.pending != nil {
+		others = append(others, s.pending)
+	}
+	for _, other := range others {
+		if other.kind == "ssh" && other.ssh.fingerprint() == g.fingerprint() {
+			return refuse(fmt.Errorf("ssh key %s is already proposed in %s; generate a fresh keypair per grant", g.fingerprint(), other.requestID), false)
+		}
 	}
 	requestID, err := newRequestID(now)
 	if err != nil {
 		return refuse(err, true)
 	}
+	reqCopy := req
 	p := &pendingProposal{
-		requestID: requestID, kind: "ssh", ssh: g, nonce: nonce,
-		expiresAt: now.Add(proposalExpiry), intentID: intentID,
+		requestID: requestID, kind: "ssh", ssh: g, sshReq: &reqCopy,
+		intentID: intentID,
 	}
 	args := map[string]any{
 		"kind": "ssh", "request_id": requestID, "source": source,
-		"canonical_hash":      g.canonicalHash(),
-		"user":                g.User,
-		"cwd":                 g.Cwd,
-		"fingerprint":         g.fingerprint(),
-		"ttl_seconds":         g.TTLSeconds,
-		"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
-		"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+		"canonical_hash": g.canonicalHash(),
+		"user":           g.User,
+		"cwd":            g.Cwd,
+		"fingerprint":    g.fingerprint(),
+		"ttl_seconds":    g.TTLSeconds,
 	}
 	if intentID != "" {
 		args["intent_id"] = intentID
@@ -903,10 +1077,12 @@ func (a *agent) proposeSSHOrigin(req sshRequest, intentID string) (map[string]an
 			transient: true,
 		}
 	}
-	s.pending = p
+	view, err := a.enqueueLocked(p, now)
+	if err != nil {
+		return refuse(err, true)
+	}
 	s.proposeTimes = append(s.proposeTimes, now)
-	a.kickRelay()
-	return a.sshProposalViewLocked(p), nil
+	return view, nil
 }
 
 // sshProposalViewLocked is what ssh_propose returns and the relay
@@ -1009,7 +1185,7 @@ func (a *agent) applySignedSSHLocked(msg signedMessage, p *pendingProposal, ap *
 	if msg.SSH == nil {
 		return burn("refused", errors.New("signed ssh approval carries no ssh object"))
 	}
-	if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil {
+	if msg.Proposal != nil || msg.Update != nil || msg.Exec != nil || msg.CapOverride != nil {
 		return burn("refused", errors.New("signed ssh approval also carries a grant/update/exec object; ambiguous kinds refuse"))
 	}
 	signed := msg.SSH
@@ -1101,12 +1277,36 @@ func (a *agent) sshRevokeTool(args map[string]any) (any, *callMeta, error) {
 	if len(reason) > sshReasonMaxLen {
 		return nil, meta, fmt.Errorf("ssh_revoke reason is too long (max %d)", sshReasonMaxLen)
 	}
-	g := a.liveSSHGrant()
-	if g == nil {
+	grantID, _, err := argString(args, "grant_id")
+	if err != nil {
+		return nil, meta, err
+	}
+	live := a.liveSSHGrants()
+	if len(live) == 0 {
 		return nil, meta, errors.New("tool \"ssh_revoke\" is not exposed: no live ssh grant")
 	}
+	var g *sshGrant
+	if grantID != "" {
+		for _, candidate := range live {
+			if candidate.ID == grantID {
+				g = candidate
+			}
+		}
+		if g == nil {
+			return nil, meta, fmt.Errorf("no live ssh grant %q", grantID)
+		}
+	} else if len(live) == 1 {
+		g = live[0]
+	} else {
+		ids := make([]string, len(live))
+		for i, candidate := range live {
+			ids[i] = candidate.ID
+		}
+		return nil, meta, fmt.Errorf("%d ssh grants are live (%s); name grant_id to revoke one (scoped revoke never guesses)", len(live), strings.Join(ids, ", "))
+	}
 	meta.grantID = g.ID
-	ended, kill, err := a.endSSHGrant("revoked", a.cfg.TokenID, "ssh_revoke: "+strings.TrimSpace(reason))
+	ended, kill, err := a.endSSHGrantByID(g.ID, "revoked", a.cfg.TokenID, "ssh_revoke: "+strings.TrimSpace(reason), false)
+	a.promoteQueue()
 	if ended == nil {
 		return nil, meta, errors.New("no live ssh grant to revoke")
 	}
@@ -1136,10 +1336,11 @@ func (a *agent) sshToolDefs() []toolDef {
 	}
 	return []toolDef{{
 		"ssh_revoke",
-		"end the live ssh grant early: removes the ephemeral key from the managed authorized_keys and kills its sshd sessions (attribution by key fingerprint where the openssh log allows; otherwise all of the user's sshd sessions, break-glass included, and the audit says so). confirm + reason required. narrowing never needs a passkey",
+		"end one live ssh grant early: removes its ephemeral key line from the managed authorized_keys and kills only sessions attributed to its key fingerprint in the openssh log (port-matched); unattributed sessions are left running and the audit says so. grant_id required when more than one ssh grant is live. confirm + reason required. narrowing never needs a passkey",
 		schema(map[string]any{
-			"confirm": prop("boolean", "must be true"),
-			"reason":  prop("string", "why end the ssh grant now, recorded in the audit log"),
+			"grant_id": prop("string", "live ssh grant id to end (required when more than one is live)"),
+			"confirm":  prop("boolean", "must be true"),
+			"reason":   prop("string", "why end the ssh grant now, recorded in the audit log"),
 		}, "confirm", "reason"),
 	}}
 }

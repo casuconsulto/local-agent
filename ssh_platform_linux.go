@@ -163,3 +163,90 @@ func parseJournalSSHText(text string) []sshLogEvent {
 }
 
 func platformApplyTrustedACL(path string) error { return nil }
+
+// platformKillSSHSessionsByPorts kills only sshd session
+// processes holding an established tcp connection whose remote
+// port is in ports (the source ports of connects attributed to
+// the grant's fingerprint in the journal). mapping: /proc/net/
+// tcp{,6} remote port -> socket inode -> /proc/<pid>/fd symlink
+// -> pid, intersected with the user's sshd session pids so a
+// reused port held by some other process is never killed.
+// sessions that cannot be attributed this way are left running.
+func platformKillSSHSessionsByPorts(username, fingerprint string, ports []int) (sshKillResult, error) {
+	result := sshKillResult{
+		Attribution: "fingerprint-port-matched",
+		Note: fmt.Sprintf("killed sshd sessions attributed to key %s by source port %v; unattributed sessions left running",
+			fingerprint, ports),
+	}
+	wantPort := map[int]bool{}
+	for _, port := range ports {
+		wantPort[port] = true
+	}
+	inodes := map[string]bool{}
+	for _, table := range []string{"net/tcp", "net/tcp6"} {
+		data, err := os.ReadFile(filepath.Join(sshProcRoot, table))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n")[1:] {
+			fields := strings.Fields(line)
+			if len(fields) < 10 || fields[3] != "01" { // established
+				continue
+			}
+			rem := fields[2]
+			colon := strings.LastIndex(rem, ":")
+			if colon < 0 {
+				continue
+			}
+			port, err := strconv.ParseInt(rem[colon+1:], 16, 32)
+			if err != nil || !wantPort[int(port)] {
+				continue
+			}
+			inodes[fields[9]] = true
+		}
+	}
+	sessionPIDs, err := linuxSSHSessionPIDs(username)
+	if err != nil {
+		return result, err
+	}
+	isSession := map[int]bool{}
+	for _, pid := range sessionPIDs {
+		isSession[pid] = true
+	}
+	var failures []string
+	for _, pid := range sessionPIDs {
+		fdDir := filepath.Join(sshProcRoot, strconv.Itoa(pid), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		matched := false
+		for _, fd := range fds {
+			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err != nil {
+				continue
+			}
+			if strings.HasPrefix(target, "socket:[") && inodes[strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+			failures = append(failures, fmt.Sprintf("pid %d: %v", pid, err))
+			continue
+		}
+		result.KilledPIDs = append(result.KilledPIDs, pid)
+	}
+	_ = isSession
+	if len(result.KilledPIDs) == 0 && len(failures) == 0 {
+		result.Attribution = "unattributed-left-running"
+		result.Note = fmt.Sprintf("no live sshd session process matched the ports attributed to key %s; sessions left running", fingerprint)
+	}
+	if len(failures) > 0 {
+		return result, fmt.Errorf("kill failures: %s", strings.Join(failures, "; "))
+	}
+	return result, nil
+}

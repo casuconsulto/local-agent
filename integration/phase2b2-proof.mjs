@@ -458,8 +458,8 @@ try {
   }
 
   const names0 = await toolNames();
-  check("R mode: 14 tools incl update_propose, no write tools",
-    names0.length === 14 && names0.includes("update_propose") &&
+  check("R mode: 15 tools incl update_propose, no write tools",
+    names0.length === 15 && names0.includes("update_propose") &&
     names0.includes("grant_propose") && !names0.includes("file_delete"),
     names0.join(","));
 
@@ -552,7 +552,7 @@ try {
     payloadA.proposal?.action === "update",
     JSON.stringify({ kind: payloadA.kind, inner: payloadA.proposal?.kind }));
   check("proposal alone exposes no write tools, mode R",
-    (await toolNames()).length === 14 && (await healthz()).mode === "R");
+    (await toolNames()).length === 15 && (await healthz()).mode === "R");
   const stPending = await statusOf(pA.request_id);
   check("grant_status reports pending update with version/rollback",
     stPending.status === "pending" && stPending.kind === "update" &&
@@ -597,7 +597,7 @@ try {
   check("no swap: binary bytes unchanged, same version/mode/tools",
     sha256(readFileSync(bin)).toString("hex") === binHashBefore &&
     (await healthz()).version === currentVersion &&
-    (await healthz()).mode === "R" && (await toolNames()).length === 14);
+    (await healthz()).mode === "R" && (await toolNames()).length === 15);
 
   // exact replay through admin submit (paste fallback, same verifier)
   const replayFile = join(tmp, "replay.json");
@@ -638,7 +638,7 @@ try {
   }
   const stB = await waitStatus(pB.request_id, (s) => s.status === "refused");
   check("signed update cannot answer grant proposal: refused, no grant, no tools",
-    stB.kind === "grant" && (await toolNames()).length === 14 &&
+    stB.kind === "grant" && (await toolNames()).length === 15 &&
     !(await toolNames()).includes("file_delete"), JSON.stringify(stB));
 
   // --- kind confusion 2: signed grant approval answering an update ---
@@ -664,7 +664,7 @@ try {
   check("signed grant approval cannot answer update proposal: refused, no swap",
     stC.kind === "update" &&
     sha256(readFileSync(bin)).toString("hex") === binHashBefore &&
-    (await toolNames()).length === 14, JSON.stringify(stC));
+    (await toolNames()).length === 15, JSON.stringify(stC));
 
   // --- signed denial of an update + shared cooldown ---
   const pD = structured(await propose("update_propose", updateArgs({
@@ -694,8 +694,8 @@ try {
   check("update proposal inside its own denial cooldown refuses",
     coolUpdate.isError === true && JSON.stringify(coolUpdate).includes("cooldown"),
     JSON.stringify(coolUpdate).slice(0, 200));
-  check("mode R at end, 14 tools, binary unchanged",
-    (await healthz()).mode === "R" && (await toolNames()).length === 14 &&
+  check("mode R at end, 15 tools, binary unchanged",
+    (await healthz()).mode === "R" && (await toolNames()).length === 15 &&
     sha256(readFileSync(bin)).toString("hex") === binHashBefore);
   check("fake relay saw no agent auth failures", relay.authFailures === 0,
     String(relay.authFailures));

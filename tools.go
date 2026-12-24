@@ -144,7 +144,7 @@ func proposalToolDefs() []toolDef {
 		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
 	}
 	return []toolDef{
-		{"grant_propose", "propose an exact grant scope for oz to approve, narrow, or deny from his phone with a passkey signature. exposes nothing and issues nothing; one pending request at a time, 15-minute expiry, denial cooldown. ask oz in chat first, with the exact scope and why",
+		{"grant_propose", "propose an exact grant scope for oz to approve, narrow, or deny from his phone with a passkey signature. exposes nothing and issues nothing; one signable request at a time across kinds, up to 8 more queued fifo (queued proposals carry no nonce and expire after 4h; signable ttl 15 minutes from promotion), denial cooldown. ask oz in chat first, with the exact scope and why",
 			schema(map[string]any{
 				"verbs":           strArray("verbs to propose, subset of C U D"),
 				"paths":           strArray("absolute path scopes (existing directories inside allow roots)"),
@@ -155,11 +155,17 @@ func proposalToolDefs() []toolDef {
 				"recursive_paths": strArray("exact paths recursive dir_delete may remove (must match a paths entry)"),
 				"reason":          prop("string", "why this grant, shown to oz on the approval page and audited"),
 			}, "verbs", "paths", "reason")},
-		{"grant_status", "status of a grant, update, exec, or ssh proposal (result carries kind): pending, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown. omit request_id for the latest",
+		{"grant_status", "status of a grant, update, exec, or ssh proposal (result carries kind): pending (signable), queued, blocked, cancelled, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown; result carries queue state {max_live_ssh, live_ssh_grants, signable, queued, cap_override}. omit request_id for the latest",
 			schema(map[string]any{
 				"request_id": prop("string", "request id from grant_propose, update_propose, exec_propose, or ssh_propose (optional)"),
 			})},
-		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; one pending request across grant and update, 15-minute expiry, denial cooldown. ask oz in chat first, with the version, changelog, and why",
+		{"proposal_cancel", "withdraw one of your queued proposals by request_id (fifo queue, phase 3.6): removes the queued entry so the next can promote. the signable proposal cannot be caller-cancelled; it resolves by oz's approval/denial, expiry, or revoke-all. confirm + reason required",
+			schema(map[string]any{
+				"request_id": prop("string", "queued proposal request id to withdraw"),
+				"confirm":    prop("boolean", "must be true"),
+				"reason":     prop("string", "why withdraw it, recorded in the audit log"),
+			}, "request_id", "confirm", "reason")},
+		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; one signable request across kinds, up to 8 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the version, changelog, and why",
 			schema(map[string]any{
 				"version":    prop("string", "release version, semver-ish x.y.z[-prerelease]; must be newer than running unless rollback=true (then equal or older)"),
 				"url":        prop("string", "exactly https://github.com/ozmos343/local-agent/releases/download/<tag>/local-agent-windows-amd64.zip with tag v<version> or <version>"),
@@ -168,7 +174,7 @@ func proposalToolDefs() []toolDef {
 				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
 				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
 			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
-		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one pending request across grant, update, exec, and ssh, 15-minute expiry, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
+		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one signable request across grant, update, exec, and ssh, up to 8 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
 			schema(map[string]any{
 				"entries":         map[string]any{"type": "array", "description": "1-8 allowlist entries: {program, args, env}", "items": map[string]any{"type": "object"}},
 				"cwd":             prop("string", "existing directory inside an allow root; every job runs there"),
@@ -177,7 +183,7 @@ func proposalToolDefs() []toolDef {
 				"ttl_seconds":     prop("integer", "grant lifetime seconds (window to start jobs; default from config, hard max enforced)"),
 				"reason":          prop("string", "why this exec scope, shown to oz on the approval page and audited"),
 			}, "entries", "cwd", "reason")},
-		{"ssh_propose", "propose a temporary full-shell ssh grant for oz to approve or deny from his phone with a passkey signature: one ephemeral ed25519 public key (generate a fresh keypair per grant; the private key never transits), one cwd inside the allow roots (declared starting directory, shown on the card; sshd does not enforce it), ttl_seconds (default 3600, hard max 14400), reason (the purpose). on approval the key is authorized for the config ssh_user with expiry-time, from=100.64.0.0/10, and no forwarding; this is a full user shell, not a sandbox, and one live ssh grant at a time. proposals normally originate as api intents picked up outbound from the relay; this inbound tool is the same gate. exposes nothing and issues nothing; one pending request across grant, update, exec, and ssh, 15-minute expiry, denial cooldown. ask oz in chat first, with the purpose, cwd, ttl, and key fingerprint",
+		{"ssh_propose", "propose a temporary full-shell ssh grant for oz to approve or deny from his phone with a passkey signature: one ephemeral ed25519 public key (generate a fresh keypair per grant; the private key never transits), one cwd inside the allow roots (declared starting directory, shown on the card; sshd does not enforce it), ttl_seconds (default 3600, hard max 14400), reason (the purpose). on approval the key is authorized for the config ssh_user with expiry-time, from=100.64.0.0/10, and no forwarding; this is a full user shell, not a sandbox; ssh concurrency cap defaults to 1 live grant (an ssh proposal reaching the head while the cap is full queues blocked-on-cap until a grant ends or oz signs a cap override from the approve page queue view). proposals normally originate as api intents picked up outbound from the relay; this inbound tool is the same gate. exposes nothing and issues nothing; one signable request across grant, update, exec, and ssh, up to 8 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the purpose, cwd, ttl, and key fingerprint",
 			schema(map[string]any{
 				"public_key":  prop("string", "exactly one ed25519 public key, ssh-ed25519 <base64>, no comment"),
 				"cwd":         prop("string", "existing directory inside an allow root; declared starting directory"),
@@ -189,30 +195,31 @@ func proposalToolDefs() []toolDef {
 
 var allowedArgs = map[string]map[string]bool{
 	"health": {}, "system_info": {},
-	"disk_usage":     {"path": true},
-	"dir_list":       {"path": true, "offset": true, "limit": true},
-	"file_read":      {"path": true, "max_bytes": true},
-	"file_stat":      {"path": true, "hash": true},
-	"process_list":   {"limit": true, "name_contains": true},
-	"service_list":   {"state": true, "name": true, "name_contains": true, "limit": true},
-	"diagnose":       {"name": true, "days": true, "min_bytes": true, "limit": true},
-	"file_create":    {"path": true, "content": true, "confirm": true, "reason": true},
-	"dir_create":     {"path": true, "confirm": true, "reason": true},
-	"file_write":     {"path": true, "content": true, "confirm": true, "reason": true},
-	"file_move":      {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_copy":      {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
-	"file_delete":    {"path": true, "hard_delete": true, "confirm": true, "reason": true},
-	"dir_delete":     {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
-	"grant_propose":  {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
-	"grant_status":   {"request_id": true},
-	"update_propose": {"version": true, "url": true, "zip_sha256": true, "exe_sha256": true, "changelog": true, "rollback": true},
-	"exec_propose":   {"entries": true, "cwd": true, "max_job_seconds": true, "max_concurrent": true, "ttl_seconds": true, "reason": true},
-	"exec_start":     {"entry_index": true, "grant_id": true, "slots": true, "confirm": true, "reason": true},
-	"exec_status":    {"job_id": true},
-	"exec_output":    {"job_id": true, "offset": true, "max_bytes": true},
-	"exec_kill":      {"job_id": true, "confirm": true, "reason": true},
-	"ssh_propose":    {"public_key": true, "cwd": true, "ttl_seconds": true, "reason": true},
-	"ssh_revoke":     {"confirm": true, "reason": true},
+	"disk_usage":      {"path": true},
+	"dir_list":        {"path": true, "offset": true, "limit": true},
+	"file_read":       {"path": true, "max_bytes": true},
+	"file_stat":       {"path": true, "hash": true},
+	"process_list":    {"limit": true, "name_contains": true},
+	"service_list":    {"state": true, "name": true, "name_contains": true, "limit": true},
+	"diagnose":        {"name": true, "days": true, "min_bytes": true, "limit": true},
+	"file_create":     {"path": true, "content": true, "confirm": true, "reason": true},
+	"dir_create":      {"path": true, "confirm": true, "reason": true},
+	"file_write":      {"path": true, "content": true, "confirm": true, "reason": true},
+	"file_move":       {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_copy":       {"source_path": true, "dest_path": true, "confirm": true, "reason": true},
+	"file_delete":     {"path": true, "hard_delete": true, "confirm": true, "reason": true},
+	"dir_delete":      {"path": true, "recursive": true, "hard_delete": true, "confirm": true, "reason": true},
+	"grant_propose":   {"verbs": true, "paths": true, "tools": true, "ttl_seconds": true, "hard_delete": true, "backups": true, "recursive_paths": true, "reason": true},
+	"grant_status":    {"request_id": true},
+	"proposal_cancel": {"request_id": true, "confirm": true, "reason": true},
+	"update_propose":  {"version": true, "url": true, "zip_sha256": true, "exe_sha256": true, "changelog": true, "rollback": true},
+	"exec_propose":    {"entries": true, "cwd": true, "max_job_seconds": true, "max_concurrent": true, "ttl_seconds": true, "reason": true},
+	"exec_start":      {"entry_index": true, "grant_id": true, "slots": true, "confirm": true, "reason": true},
+	"exec_status":     {"job_id": true},
+	"exec_output":     {"job_id": true, "offset": true, "max_bytes": true},
+	"exec_kill":       {"job_id": true, "confirm": true, "reason": true},
+	"ssh_propose":     {"public_key": true, "cwd": true, "ttl_seconds": true, "reason": true},
+	"ssh_revoke":      {"grant_id": true, "confirm": true, "reason": true},
 }
 
 type agent struct {
@@ -245,7 +252,7 @@ type agent struct {
 	// phase 3.5 ssh seams, tests only, never reachable from the
 	// tool surface: availability, session kill, session log.
 	sshAvailableHook func() (bool, string)
-	sshKillHook      func(user, fingerprint string) (sshKillResult, error)
+	sshKillHook      func(g *sshGrant, blunt bool, ports []int) (sshKillResult, error)
 	sshLogHook       func(g *sshGrant, since time.Time) ([]sshLogEvent, error)
 	restartMode      string // "" = scm on windows, exec elsewhere
 	updatePID        int    // 0 = os.Getpid; tests point at a dummy process
@@ -313,8 +320,9 @@ func (a *agent) mode() string {
 }
 
 // listTools is the dynamic tools/list: 9 reads + grant_propose/
-// grant_status/update_propose/exec_propose/ssh_propose always
-// (14 in R), plus exactly the write tools live grants expose,
+// grant_status/proposal_cancel/update_propose/exec_propose/
+// ssh_propose always (15 in R), plus exactly the write tools
+// live grants expose,
 // plus the exec job tools a live exec grant (or a still-running
 // job) exposes, plus ssh_revoke while an ssh grant is live.
 func (a *agent) listTools() []toolDef {
@@ -597,12 +605,34 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			return read(nil, err)
 		}
 		return read(a.proposalStatus(requestID), nil)
+	case "proposal_cancel":
+		a.pollRelayOnce()
+		requestID, present, err := argString(args, "request_id")
+		if err != nil || !present || requestID == "" {
+			return read(nil, errors.New("proposal_cancel requires request_id"))
+		}
+		confirm, err := argBool(args, "confirm")
+		if err != nil {
+			return read(nil, err)
+		}
+		reason, present, err := argString(args, "reason")
+		if err != nil {
+			return read(nil, err)
+		}
+		if !confirm {
+			return read(nil, errors.New("proposal_cancel requires confirm=true"))
+		}
+		if !present || strings.TrimSpace(reason) == "" {
+			return read(nil, errors.New("proposal_cancel requires a reason, recorded in the audit log"))
+		}
+		return read(a.cancelQueuedProposal(requestID, strings.TrimSpace(reason)))
 	case "health":
 		n, expired := a.grants.activeCount()
 		a.auditExpired(expired)
 		execGrants, execExpired := a.exec.list()
 		a.auditExecExpired(execExpired)
 		runningJobs := a.exec.runningJobs()
+		sshGrants := a.liveSSHGrants()
 		sshGrant := a.liveSSHGrant()
 		sshAvailable, sshUnavailableReason := a.sshAvailability()
 		mode := "R"
@@ -610,7 +640,10 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			mode = "R+grant"
 		}
 		a.approve.mu.Lock()
+		a.promoteQueueLocked(a.approve.now())
 		pending := a.approve.pending != nil
+		queued := len(a.approve.queue)
+		queueState := a.queueStateLocked(a.approve.now())
 		approvers := a.approve.activeApprovers()
 		a.approve.mu.Unlock()
 		return read(map[string]any{
@@ -619,7 +652,9 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
 			"live_grants": n, "live_exec_grants": len(execGrants),
 			"running_exec_jobs": runningJobs, "pending_proposal": pending,
+			"queued_proposals": queued, "queue": queueState,
 			"ssh_available": sshAvailable, "live_ssh_grant": sshGrant != nil,
+			"live_ssh_grants": len(sshGrants), "max_live_ssh": a.sshEffectiveCap(time.Now()),
 			"ssh_unavailable_reason": sshUnavailableReason,
 			"approvers":              approvers, "relay_configured": a.relay != nil,
 			"relay_intent_poll_seconds": a.cfg.RelayIntentPollSeconds,

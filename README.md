@@ -58,7 +58,8 @@ or deny (see phone approval below):
 | `update_propose` | a self-update to an exact signed release |
 | `exec_propose` | an exec program allowlist (legacy/internal route; normally exec proposals arrive as api intents the agent picks up outbound) |
 | `ssh_propose` | a temporary ssh shell grant (same intent route) |
-| `grant_status` | status of any pending/resolved proposal |
+| `grant_status` | status of any pending/queued/resolved proposal, with queue state |
+| `proposal_cancel` | withdraw a queued proposal |
 
 `diagnose` is where "run a command" lives in read mode: pre-vetted,
 fixed-argv diagnostics. there is no caller-supplied argv and no shell
@@ -82,11 +83,18 @@ in read mode.
   basename, stdin is closed, the environment is scrubbed, and output
   goes to a capped log. it is an allowlist boundary, not a sandbox —
   a running program can do anything the service account can do.
-- **ssh** — one temporary full user shell: an ephemeral ed25519 key
+- **ssh** — a temporary full user shell: an ephemeral ed25519 key
   authorized for a declared purpose and ttl (default 1h, hard max
-  4h), tailnet-source-restricted, no forwarding. expiry or revoke
-  removes the key and kills sessions. this is honestly scoped by
-  time, purpose, and audit — not by confinement.
+  4h), tailnet-source-restricted, no forwarding. one live ssh grant
+  at a time by default; the owner can sign a cap override from the
+  approval page to admit one specific queued ssh proposal and
+  raise the cap (max 4) until the override expires or the live
+  count falls back to one. each grant has its own key line;
+  expiry or revoke removes that line and kills only sessions
+  attributed to that key's fingerprint (unattributed sessions are
+  left running and audited; revoke-all is the blunt instrument).
+  this is honestly scoped by time, purpose, and audit — not by
+  confinement.
 - **self-update** — the agent downloads an exact approved release
   from this repo's github releases, verifies both zip and exe
   sha256, swaps the binary, and rolls back automatically if the new
@@ -116,9 +124,16 @@ extends, or widens a grant.
 
 ## phone approval
 
-the ai asks the owner in chat first; then a proposal is stored as
-the single pending request (15-minute expiry, nonce, rate limits,
-and a denial cooldown ladder after signed denials) and posted to a
+the ai asks the owner in chat first; then a proposal enters a fifo
+queue in the agent (max 8 queued + 1 signable across grant, update,
+exec, and ssh). only the signable proposal carries a nonce and a
+15-minute expiry; queued proposals expose and issue nothing, expire
+after 4 hours waiting, and promote in order as the signable one
+resolves, with a fresh nonce and clock. an ssh proposal reaching
+the head while the ssh cap is full waits there blocked-on-cap until
+a grant ends or the owner signs a cap override. proposals are
+rate limited, with a denial cooldown ladder after signed denials.
+the signable (or blocked-head) proposal is posted to a
 relay mailbox the agent polls outbound-only. the owner approves,
 narrows, or denies at an approval page with a passkey; the agent
 verifies the webauthn signature itself against pinned public keys

@@ -56,7 +56,8 @@ type adminResponse struct {
 	Grants     []*grant          `json:"grants,omitempty"`
 	ExecGrant  *execGrant        `json:"exec_grant,omitempty"`
 	ExecGrants []*execGrant      `json:"exec_grants,omitempty"`
-	SSHGrant   *sshGrant         `json:"ssh_grant,omitempty"`
+	SSHGrant   *sshGrant         `json:"ssh_grant,omitempty"` // oldest live, compat
+	SSHGrants  []*sshGrant       `json:"ssh_grants,omitempty"`
 	Revoked    []string          `json:"revoked,omitempty"`
 	Enrollment *enrollmentInfo   `json:"enrollment,omitempty"`
 	Approvers  []approverSummary `json:"approvers,omitempty"`
@@ -222,7 +223,12 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 		if execActive == nil {
 			execActive = []*execGrant{}
 		}
-		return adminResponse{OK: true, Grants: active, ExecGrants: execActive, SSHGrant: a.liveSSHGrant()}
+		sshLive := a.liveSSHGrants()
+		var sshFirst *sshGrant
+		if len(sshLive) > 0 {
+			sshFirst = sshLive[0]
+		}
+		return adminResponse{OK: true, Grants: active, ExecGrants: execActive, SSHGrant: sshFirst, SSHGrants: sshLive}
 	case "revoke":
 		revoked, expired := a.grants.revoke(req.ID)
 		a.auditExpired(expired)
@@ -240,16 +246,16 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 		execRevoked, execExpired := a.exec.revoke(req.ID)
 		a.auditExecExpired(execExpired)
 		if execRevoked == nil {
-			// phase 3.5: the id may name the live ssh grant;
-			// revoking it removes the key line and kills sessions.
-			if live := a.liveSSHGrant(); live != nil && live.ID == req.ID {
-				ended, _, err := a.endSSHGrant("revoked", "oz-local-cli", "local revoke")
-				if ended != nil {
-					if err != nil {
-						return adminResponse{Error: fmt.Sprintf("ssh grant %s ended with partial failure: %v", ended.ID, err)}
-					}
-					return adminResponse{OK: true, Revoked: []string{ended.ID}}
+			// phase 3.5/3.6: the id may name a live ssh grant;
+			// revoking it removes its key line and kills only
+			// its fingerprint-attributed sessions (scoped).
+			ended, _, err := a.endSSHGrantByID(req.ID, "revoked", "oz-local-cli", "local revoke", false)
+			if ended != nil {
+				a.promoteQueue()
+				if err != nil {
+					return adminResponse{Error: fmt.Sprintf("ssh grant %s ended with partial failure: %v", ended.ID, err)}
 				}
+				return adminResponse{OK: true, Revoked: []string{ended.ID}}
 			}
 			return adminResponse{Error: fmt.Sprintf("no live grant %q", req.ID)}
 		}
@@ -277,19 +283,20 @@ func (s *adminServer) dispatch(req adminRequest) adminResponse {
 			execIDs = append(execIDs, g.ID)
 		}
 		killed := a.killAllExecJobs("revoke_all", "oz-local-cli")
-		sshRevoked, _, _ := a.endSSHGrant("revoked", "oz-local-cli", "local revoke-all")
-		sshRevokedID := ""
-		if sshRevoked != nil {
-			sshRevokedID = sshRevoked.ID
-			execIDs = append(execIDs, sshRevokedID)
-		}
+		sshRevokedIDs := a.endAllSSHGrants("revoked", "oz-local-cli", "local revoke-all (blunt: all sshd sessions)")
+		sshRevokedID := strings.Join(sshRevokedIDs, ",")
+		execIDs = append(execIDs, sshRevokedIDs...)
+		a.approve.mu.Lock()
+		cancelledIDs := a.cancelAllProposalsLocked("oz-local-cli", "proposal cancelled by local revoke-all", a.approve.now())
+		a.approve.mu.Unlock()
 		a.audit.append(auditEntry{
 			Event: "grant_revoke_all", Caller: "oz-local-cli", Result: "ok",
 			Args: map[string]any{
-				"revoked":          strings.Join(ids, ","),
-				"revoked_exec":     strings.Join(execIDs, ","),
-				"killed_exec_jobs": strings.Join(killed, ","),
-				"revoked_ssh":      sshRevokedID,
+				"revoked":            strings.Join(ids, ","),
+				"revoked_exec":       strings.Join(execIDs, ","),
+				"killed_exec_jobs":   strings.Join(killed, ","),
+				"revoked_ssh":        sshRevokedID,
+				"cancelled_requests": strings.Join(cancelledIDs, ","),
 			},
 		})
 		return adminResponse{OK: true, Revoked: append(ids, execIDs...)}

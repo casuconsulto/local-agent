@@ -66,11 +66,15 @@ func enableSSH(t *testing.T, rig *testRig) *sshRigHooks {
 	writeFile(t, sshdStub, "stub")
 	rig.agent.cfg.SSHDPath = sshdStub
 	hooks := &sshRigHooks{}
-	rig.agent.sshKillHook = func(user, fingerprint string) (sshKillResult, error) {
-		hooks.kills = append(hooks.kills, user+" "+fingerprint)
+	rig.agent.sshKillHook = func(g *sshGrant, blunt bool, ports []int) (sshKillResult, error) {
+		hooks.kills = append(hooks.kills, g.User+" "+g.fingerprint())
+		attribution := "fingerprint-port-matched"
+		if blunt {
+			attribution = "unattributed-all-user-sshd-sessions"
+		}
 		return sshKillResult{
 			KilledPIDs:  []int{4242},
-			Attribution: "unattributed-all-user-sshd-sessions",
+			Attribution: attribution,
 			Note:        "test kill",
 		}, nil
 	}
@@ -216,9 +220,9 @@ func TestSSHProposalSignedApprovalAndRevoke(t *testing.T) {
 	enrollKey(t, rig, auth, "phone")
 	key := testSSHKey(t)
 
-	// R mode: 14 tools, ssh_propose present, ssh_revoke absent.
+	// R mode: 15 tools, ssh_propose present, ssh_revoke absent.
 	names := rig.toolNames(t)
-	if len(names) != 14 || !names["ssh_propose"] || names["ssh_revoke"] {
+	if len(names) != 15 || !names["ssh_propose"] || names["ssh_revoke"] {
 		t.Fatalf("R tool list: %v", names)
 	}
 	view, err := rig.agent.proposeSSH(sshReq(rig, key))
@@ -229,7 +233,7 @@ func TestSSHProposalSignedApprovalAndRevoke(t *testing.T) {
 		view["proposal"] == nil || view["fingerprint"] == "" || view["full_shell"] != true {
 		t.Fatalf("ssh proposal view: %v", view)
 	}
-	if names := rig.toolNames(t); len(names) != 14 || names["ssh_revoke"] {
+	if names := rig.toolNames(t); len(names) != 15 || names["ssh_revoke"] {
 		t.Fatalf("proposal exposed tools: %v", names)
 	}
 	if lines := managedLines(t, rig); len(lines) != 0 {
@@ -266,7 +270,7 @@ func TestSSHProposalSignedApprovalAndRevoke(t *testing.T) {
 			t.Fatalf("managed line missing %q:\n%s", want, line)
 		}
 	}
-	if names := rig.toolNames(t); len(names) != 15 || !names["ssh_revoke"] {
+	if names := rig.toolNames(t); len(names) != 16 || !names["ssh_revoke"] {
 		t.Fatalf("tools under ssh grant: %v", names)
 	}
 	health, _, err := rig.agent.callTool(context.Background(), "health", map[string]any{})
@@ -277,10 +281,18 @@ func TestSSHProposalSignedApprovalAndRevoke(t *testing.T) {
 	if h["ssh_available"] != true || h["live_ssh_grant"] != true || h["mode"] != "R+grant" {
 		t.Fatalf("health under ssh grant: %v", h)
 	}
-	// one live grant: a second proposal refuses.
+	// cap 1 live: a second ssh proposal queues blocked-on-cap
+	// (phase 3.6), it does not refuse and is not signable.
 	resetProposalRate(rig)
-	if _, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t))); err == nil {
-		t.Fatal("second ssh proposal accepted while one live")
+	blockedView, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+	if err != nil {
+		t.Fatalf("second ssh proposal while one live: %v", err)
+	}
+	if blockedView["status"] != "blocked" || blockedView["blocked_reason"] != blockedOnCap || blockedView["nonce_b64url"] != nil {
+		t.Fatalf("blocked ssh view: %v", blockedView)
+	}
+	if _, err := rig.agent.cancelQueuedProposal(blockedView["request_id"].(string), "test cleanup"); err != nil {
+		t.Fatal(err)
 	}
 	resetProposalRate(rig)
 	// replay refuses.
@@ -311,7 +323,7 @@ func TestSSHProposalSignedApprovalAndRevoke(t *testing.T) {
 	if len(hooks.kills) != 1 || !strings.HasPrefix(hooks.kills[0], "oz SHA256:") {
 		t.Fatalf("session kills: %v", hooks.kills)
 	}
-	if names := rig.toolNames(t); len(names) != 14 || names["ssh_revoke"] {
+	if names := rig.toolNames(t); len(names) != 15 || names["ssh_revoke"] {
 		t.Fatalf("tools after revoke: %v", names)
 	}
 	entries := auditEvents(t, rig)
@@ -447,7 +459,7 @@ func TestSSHExpiryAndStartupClear(t *testing.T) {
 	}
 	// expire it: sweeper path removes line, kills, audits.
 	rig.agent.ssh.mu.Lock()
-	rig.agent.ssh.live.ExpiresAt = time.Now().Add(-time.Minute)
+	rig.agent.ssh.grants[g.ID].ExpiresAt = time.Now().Add(-time.Minute)
 	rig.agent.ssh.mu.Unlock()
 	rig.agent.expireSSHIfNeeded(time.Now())
 	if rig.agent.liveSSHGrant() != nil || len(managedLines(t, rig)) != 0 {

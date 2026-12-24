@@ -47,6 +47,31 @@ import (
 //
 //	POST   {base}/local-agent/relay/v1/proposals
 //	       body: proposal view (kind grant|update|exec|ssh, request_id,
+//	       queue state embedded (phase 3.6): queue:{max_live_ssh,
+//	       live_ssh_grants:[{id, purpose, fingerprint, expires_at,
+//	       user}], signable:{request_id, kind, purpose, expires_at}
+//	       |null, queued:[{request_id, kind, purpose, position,
+//	       blocked_reason, expires_at, fingerprint}],
+//	       cap_override|null} — the relay also serves this state
+//	       at GET /page/queue/<node_id> for the approve page queue
+//	       view. when no proposal is signable but the queue head
+//	       is blocked (blocked-on-cap / denial-cooldown /
+//	       ssh-unavailable), the agent posts the blocked head
+//	       instead: status "blocked", signable false, blocked_
+//	       reason, position, provisional proposal object, queue
+//	       state, approver_credential_ids, expires_at = queue
+//	       expiry, and NO nonce/challenge/canonical_bytes (not
+//	       signable). oz's cap override returns as a signed
+//	       message {kind:"cap_override", cap_override:{action,
+//	       admit_request_id, expires_at, id, issued_at,
+//	       max_live_ssh, node_id}, nonce, assertion} posted by
+//	       the page to POST /page/cap-overrides {node_id,
+//	       message} and delivered by the relay to the blocked
+//	       head's proposal response mailbox below; challenge =
+//	       sha256(canonical_cap_override_bytes || nonce ||
+//	       node_id). a signed proposal_cancel {kind, request_id,
+//	       issued_at, nonce, node_id, assertion} may arrive via
+//	       the same response mailbox or the revocations mailbox.
 //	       node_id, proposal, canonical_bytes, canonical_hash,
 //	       nonce_b64url, challenge_b64url, expires_at, approval_url,
 //	       rp_id, origin, path_normalization windows|posix — the
@@ -128,8 +153,14 @@ import (
 //	       claim/complete identically through proposeSSH.
 //	       (a bare json array of the same objects is also accepted).
 //	       FIFO by created_at. the agent claims at most one intent
-//	       per cycle and only when no proposal is pending — while a
-//	       proposal is pending the queue is left untouched. 404 =
+//	       per cycle, into the proposal queue (phase 3.6: 1
+//	       signable + 8 queued fifo across kinds) even while a
+//	       proposal is signable; only a full queue, denial
+//	       cooldown, or rate limit leaves intents at the api.
+//	       claim body gains status (pending|queued|blocked),
+//	       queue_position, blocked_reason; proposal_expires_at
+//	       is the signable expiry, or the 4h queue expiry while
+//	       queued/blocked. 404 =
 //	       no intent route / no queue; treated as empty so an older
 //	       relay does not poison the error state.
 //	POST   {base}/local-agent/relay/v1/intents/{intent_id}/claim
@@ -292,24 +323,29 @@ func (a *agent) kickRelay() {
 func (r *relayClient) pollLoop() {
 	for {
 		r.cycle()
-		if !r.agent.relayNeedsPolling() {
-			r.mu.Lock()
-			r.running = false
-			r.mu.Unlock()
-			// a proposal may have landed between the check and the
-			// flag flip; recheck once before actually stopping.
+		if r.agent.relayNeedsPolling() {
+			time.Sleep(r.interval)
+			// resolved while sleeping (admin paste, expiry):
+			// do not run one more ambient cycle.
 			if r.agent.relayNeedsPolling() {
-				r.mu.Lock()
-				if !r.running {
-					r.running = true
-					r.mu.Unlock()
-					continue
-				}
-				r.mu.Unlock()
+				continue
 			}
-			return
 		}
-		time.Sleep(r.interval)
+		r.mu.Lock()
+		r.running = false
+		r.mu.Unlock()
+		// a proposal may have landed between the check and the
+		// flag flip; recheck once before actually stopping.
+		if r.agent.relayNeedsPolling() {
+			r.mu.Lock()
+			if !r.running {
+				r.running = true
+				r.mu.Unlock()
+				continue
+			}
+			r.mu.Unlock()
+		}
+		return
 	}
 }
 
@@ -336,7 +372,14 @@ func (a *agent) relayNeedsPolling() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	a.promoteQueueLocked(now)
 	if s.pending != nil && now.Before(s.pending.expiresAt) {
+		return true
+	}
+	if len(s.queue) > 0 {
+		// blocked head: cap_override / signed cancel answers
+		// land in its response mailbox; poll fast so oz's
+		// override admits promptly.
 		return true
 	}
 	if s.enrollment != nil && s.enrollment.state == "open" && now.Before(s.enrollment.expiresAt) {
@@ -363,11 +406,19 @@ func (a *agent) snapshotRelayWork() relayWork {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	a.expirePendingLocked(now)
+	a.promoteQueueLocked(now)
 	var w relayWork
 	if s.pending != nil {
 		w.proposalID = s.pending.requestID
 		w.proposalPayload = a.proposalViewLocked(s.pending)
+	} else if len(s.queue) > 0 {
+		// blocked head payload: queue state for the page queue
+		// view (relay also serves it at GET /page/queue/<node>),
+		// and the response mailbox oz's cap_override answer
+		// returns through. no nonce: not signable.
+		head := s.queue[0]
+		w.proposalID = head.requestID
+		w.proposalPayload = a.blockedProposalPayloadLocked(head, now)
 	}
 	if s.enrollment != nil && s.enrollment.state == "open" && now.Before(s.enrollment.expiresAt) {
 		w.enrollmentID = s.enrollment.id
@@ -609,6 +660,9 @@ type trackedIntent struct {
 	approvalURL       string
 	proposalExpiresAt time.Time
 	claimPending      bool
+	claimStatus       string // pending | queued | blocked at claim time
+	queuePosition     int
+	blockedReason     string
 	completionPending bool
 	completionStatus  string
 	completionDetail  string
@@ -661,6 +715,9 @@ func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) boo
 		"request_id":          t.requestID,
 		"approval_url":        t.approvalURL,
 		"proposal_expires_at": t.proposalExpiresAt.UTC().Format(time.RFC3339),
+		"status":              t.claimStatus,
+		"queue_position":      t.queuePosition,
+		"blocked_reason":      t.blockedReason,
 	})
 	if err != nil {
 		note(fmt.Errorf("claim intent %s: %w", t.intentID, err))
@@ -760,7 +817,7 @@ func intentCompletionForOutcome(o *proposalOutcome, runPresent bool) (string, st
 			detail = "proposal expired unanswered"
 		}
 		return "expired", detail
-	case "revoked":
+	case "revoked", "cancelled":
 		detail := o.detail
 		if detail == "" {
 			detail = "pending proposal cancelled by signed revoke-all"
@@ -807,8 +864,11 @@ func (r *relayClient) retryTrackedIntents(note func(error)) {
 		// outcome should have been retained, so this is only a
 		// backstop against a pruned/lost record. complete expired
 		// rather than dangling claimed forever.
-		if !t.proposalExpiresAt.IsZero() && !r.agent.approve.now().Before(t.proposalExpiresAt) &&
-			r.agent.proposalStatus(t.requestID)["status"] != "pending" {
+		if !t.proposalExpiresAt.IsZero() && !r.agent.approve.now().Before(t.proposalExpiresAt) {
+			switch r.agent.proposalStatus(t.requestID)["status"] {
+			case "pending", "queued", "blocked":
+				continue
+			}
 			r.completeIntent(t, "expired", "proposal expired unanswered", note)
 		}
 	}
@@ -1016,9 +1076,19 @@ func (r *relayClient) processIntents(note func(error)) {
 			goto prune
 		}
 
-		// eligible head: a pending proposal (any kind, any origin)
-		// leaves the whole queue untouched.
-		if r.agent.hasPendingProposal() {
+		// eligible head: claims into the proposal queue (phase
+		// 3.6) even while another proposal is signable; only a
+		// full queue (8 queued) leaves intents at the api.
+		if r.agent.proposalQueueFull() {
+			t := r.trackIntent(intent.IntentID)
+			reason := "proposal queue full (8 queued); intent left at the api"
+			if t.deferredReason != reason {
+				t.deferredReason = reason
+				r.agent.audit.append(auditEntry{
+					Event: "intent_pickup_deferred", Caller: "api-intent", Result: "ok",
+					Reason: reason, Args: map[string]any{"intent_id": intent.IntentID},
+				})
+			}
 			scannedAll = false
 			goto prune
 		}
@@ -1128,7 +1198,14 @@ func (r *relayClient) processIntents(note func(error)) {
 		t.kind = intentKind
 		t.requestID, _ = view["request_id"].(string)
 		t.approvalURL, _ = view["approval_url"].(string)
+		t.claimStatus, _ = view["status"].(string)
+		if pos, ok := view["position"].(int); ok {
+			t.queuePosition = pos
+		}
+		t.blockedReason, _ = view["blocked_reason"].(string)
 		if expires, ok := view["expires_at"].(string); ok {
+			t.proposalExpiresAt, _ = time.Parse(time.RFC3339, expires)
+		} else if expires, ok := view["queued_expires_at"].(string); ok {
 			t.proposalExpiresAt, _ = time.Parse(time.RFC3339, expires)
 		}
 		t.runPresent = runPresent
@@ -1137,7 +1214,7 @@ func (r *relayClient) processIntents(note func(error)) {
 		// post the proposal payload now so the approval_url the
 		// claim announces already resolves at the relay; the fast
 		// poller re-posts every cycle if this one fails.
-		if work := r.agent.snapshotRelayWork(); work.proposalPayload != nil && work.proposalID == t.requestID {
+		if work := r.agent.snapshotRelayWork(); work.proposalPayload != nil {
 			status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", work.proposalPayload)
 			if err != nil {
 				note(fmt.Errorf("post proposal: %w", err))
@@ -1146,7 +1223,8 @@ func (r *relayClient) processIntents(note func(error)) {
 			}
 		}
 		r.attemptIntentClaim(t, note)
-		// one claim per cycle: the pending slot is now occupied.
+		// one claim per cycle; the next intent claims into the
+		// queue on a later cycle.
 		scannedAll = false
 		goto prune
 	}

@@ -1320,11 +1320,102 @@ key lifecycle:
   it is never a surprise mid-incident.
 
 caps the signature cannot override: ttl default 60m, hard max
-240m; one live ssh grant at a time (a second approval while one is
-live refuses; revoke or wait); cwd caps as exec; public key must
-parse as exactly one ed25519 key; user must equal config; reason
-non-empty, bounded. one pending proposal across all kinds,
-15-minute proposal expiry, denial cooldown ladder — unchanged.
+240m; cwd caps as exec; public key must parse as exactly one
+ed25519 key; user must equal config; reason non-empty, bounded.
+denial cooldown ladder — unchanged.
+
+#### proposal queue + cap override (oz ruling Dec 23, 2026)
+
+provenance: oz 2026-12-23 23:36 cst, exact: "a proposal queue
+with the ability to override the cap and allow more if i want. by
+default it won't but i can explicitly go to it and go through
+some sort of process to allow doing it". trigger: two legitimate
+ssh jobs collided under one-live-grant + one-pending-proposal.
+
+current rule:
+
+- proposals queue fifo in the agent, max 8 queued + 1 signable.
+  one signable (active) proposal at a time across all kinds;
+  queued proposals are not signable, carry no nonce/challenge,
+  and expose/issue nothing. when the active proposal resolves
+  (approved, denied, expired, refused) the queue head becomes
+  signable, gets fresh nonce + 15-minute signable ttl, and
+  fan-out (deck + phone) fires then — not at queue time. queue
+  wait does not consume signable ttl; queued entries expire
+  after 4h waiting (intent expiry at the api remains separate
+  and bounds pickup). denial cooldown applies at signing time
+  as before; a queued proposal denied once signable follows the
+  same ladder. queue order is fifo, no agent reordering, no
+  priority flags. cancel removes a queued entry.
+- ssh concurrency cap defaults to 1 live grant. an ssh proposal
+  reaching signable while the cap is full stays queued-head
+  blocked (visible as blocked-on-cap, not signable) until a
+  live grant ends or oz overrides. other kinds behind it wait
+  fifo; oz may cancel the blocked entry to unblock.
+- cap override is oz-initiated only, from the approve page
+  queue view showing live grants (purpose, fingerprint, expiry)
+  and queued proposals. oz selects one specific queued ssh
+  proposal and passkey-signs a canonical `cap_override` object
+  {action, id (override request id), admit_request_id,
+  max_live_ssh (2..4), expires_at (<=4h), issued_at, node_id}.
+  the agent verifies the approver signature, admits that one
+  proposal to signable despite the cap, and raises the cap to
+  max_live_ssh until override expiry or until live count falls
+  back to 1, whichever first. admission is not approval: the
+  proposal still needs its own passkey signature over its exact
+  scope, full-shell banner unchanged. no agent/api-initiated
+  override, no silent flag, no standing raise: expiry returns
+  cap to 1 automatically, existing grants run to their own
+  expiry (override expiry never kills a live grant).
+- concurrent grants: each grant own key line, fingerprint,
+  expiry, audit arc. revoke is fingerprint-scoped: key line
+  removal always scoped; session kill targets sessions
+  attributed to that fingerprint in the openssh log
+  (port-matched). where attribution is unavailable the session
+  is left running and the audit says so plainly — blunt
+  kill-all is reserved for signed/local revoke-all, which
+  names that scope. expiry likewise scoped.
+- visibility: approve page queue view (live grants, signable,
+  queued with position + blocked reason, override process);
+  deck fan-out carries queued/blocked state; history ledger
+  records queued, admitted-by-override, override signed/expired
+  events. audit: queue entry/exit, override issuance
+  (admit id, max, expiry, approver), admission, cap return.
+
+agent slice built Dec 23, 2026 (v0.6.0-phase36-queue, not
+installed on the Lenovo): fifo queue max 8 queued + 1 signable
+across kinds (queued: no nonce/challenge, 4h wait expiry,
+promotion on resolve with fresh nonce + 15m signable ttl +
+grant clock rebuilt at promotion, denial cooldown gates
+promotion), ssh head blocked-on-cap at cap 1, canonical
+cap_override {action, admit_request_id, expires_at, id,
+issued_at, max_live_ssh 2..4, node_id} fixture-pinned
+(cap_override_vectors; cancel_vectors for signed queued
+cancel), approver webauthn verify like proposals, admission of
+the blocked head only (fifo stands; override ends on expiry —
+admitted-unapproved demotes to blocked head, nonce invalidated
+— on admitted resolution without approval, or on live count
+falling back to 1 after admission approval), concurrent ssh
+grants map with fingerprint-scoped revoke/expiry (key line
+scoped; session kill port-matched to fingerprint-attributed
+connects, unattributed left running + audit plain; revoke-all
+blunt, cancels signable + queue, ends override), relay
+payloads embed queue state {max_live_ssh, live_ssh_grants:
+[{id, purpose, fingerprint, expires_at, user}], signable:
+{request_id, kind, purpose, expires_at}|null, queued:
+[{request_id, kind, purpose, position, blocked_reason,
+expires_at, fingerprint}], cap_override|null} under `queue`
+(relay serves GET /page/queue/<node_id>); blocked head posts a
+nonce-less blocked payload, override answer returns through
+its response mailbox (page POST /page/cap-overrides {node_id,
+message:{kind:"cap_override", cap_override, nonce,
+assertion}}, challenge sha256(canonical || nonce || node_id));
+`proposal_cancel` tool (R is 15) + signed proposal_cancel;
+intent pickup claims into the queue (claim gains status/
+queue_position/blocked_reason). proof: go gate tests
+(queue_test.go) + full suite; approve-page queue view and
+relay queue/override routes are sibling slices, Lenovo install
++ live two-grant drill owed.
 
 audit: proposal, issuance (grant id, fingerprint, ttl, cwd,
 purpose), key authorized/removed, revoke, expiry, session

@@ -221,12 +221,21 @@ func TestUpdateProposalLifecycle(t *testing.T) {
 		structured["version"] != testNextVersion || structured["current_version"] != testCurrentVersion {
 		t.Fatalf("update proposal view: %v", structured)
 	}
-	if names := rig.toolNames(t); len(names) != 14 || !names["update_propose"] || names["file_delete"] {
+	if names := rig.toolNames(t); len(names) != 15 || !names["update_propose"] || names["file_delete"] {
 		t.Fatalf("tool list with update pending: %v", names)
 	}
-	// one pending across kinds: a grant proposal refuses now.
-	if _, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"}); err == nil {
-		t.Fatal("grant proposal accepted while update pending")
+	// one signable across kinds: a grant proposal queues fifo
+	// behind the update, no nonce (phase 3.6).
+	resetProposalRate(rig)
+	queuedGrant, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"})
+	if err != nil {
+		t.Fatalf("grant proposal while update signable: %v", err)
+	}
+	if queuedGrant["status"] != "queued" || queuedGrant["nonce_b64url"] != nil {
+		t.Fatalf("queued grant view: %v", queuedGrant)
+	}
+	if _, err := rig.agent.cancelQueuedProposal(queuedGrant["request_id"].(string), "test cleanup"); err != nil {
+		t.Fatal(err)
 	}
 	if st := rig.agent.proposalStatus(requestID); st["status"] != "pending" || st["kind"] != "update" || st["version"] != testNextVersion {
 		t.Fatalf("status: %v", st)

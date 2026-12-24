@@ -117,3 +117,66 @@ func platformApplyTrustedACL(path string) error {
 	}
 	return nil
 }
+
+// platformKillSSHSessionsByPorts kills only sshd session
+// processes owning an established tcp connection whose remote
+// port is in ports (source ports of connects attributed to the
+// grant's fingerprint in the OpenSSH/Operational log).
+// Get-NetTCPConnection maps remote port -> owning pid; the pid
+// must also be an sshd session process (parent is sshd.exe) so
+// a reused port held by another process is never killed.
+// ports are validated ints generated agent-side, never caller
+// strings, before they enter the fixed script.
+func platformKillSSHSessionsByPorts(user, fingerprint string, ports []int) (sshKillResult, error) {
+	result := sshKillResult{
+		Attribution: "fingerprint-port-matched",
+		Note: fmt.Sprintf("killed sshd sessions attributed to key %s by source port %v; unattributed sessions left running",
+			fingerprint, ports),
+	}
+	portList := make([]string, 0, len(ports))
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			continue
+		}
+		portList = append(portList, strconv.Itoa(port))
+	}
+	if len(portList) == 0 {
+		result.Attribution = "unattributed-left-running"
+		result.Note = "no valid attributed source ports; sessions left running"
+		return result, nil
+	}
+	script := `$ports=@(` + strings.Join(portList, ",") + `); ` +
+		`$all=Get-CimInstance Win32_Process -Filter "Name='sshd.exe'"; $ids=@{}; foreach($p in $all){$ids[[int]$p.ProcessId]=$true}; ` +
+		`$sessions=@{}; foreach($p in $all){ if($ids.ContainsKey([int]$p.ParentProcessId)){ $sessions[[int]$p.ProcessId]=$true } }; ` +
+		`Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.RemotePort } | ForEach-Object { if($sessions.ContainsKey([int]$_.OwningProcess)){ [int]$_.OwningProcess } }`
+	out, err := powershell(context.Background(), script)
+	if err != nil {
+		return result, fmt.Errorf("enumerate sshd sessions by port: %w", err)
+	}
+	taskkill := "taskkill.exe"
+	if root := os.Getenv("SystemRoot"); root != "" {
+		taskkill = filepath.Join(root, "System32", "taskkill.exe")
+	}
+	seen := map[int]bool{}
+	var failures []string
+	for _, line := range strings.Split(string(out), "\n") {
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || pid <= 0 || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		if _, err := runFixed(context.Background(), 15*time.Second, taskkill, "/PID", strconv.Itoa(pid), "/T", "/F"); err != nil {
+			failures = append(failures, fmt.Sprintf("pid %d: %v", pid, err))
+			continue
+		}
+		result.KilledPIDs = append(result.KilledPIDs, pid)
+	}
+	if len(result.KilledPIDs) == 0 && len(failures) == 0 {
+		result.Attribution = "unattributed-left-running"
+		result.Note = fmt.Sprintf("no live sshd session process matched the ports attributed to key %s; sessions left running", fingerprint)
+	}
+	if len(failures) > 0 {
+		return result, fmt.Errorf("taskkill failures: %s", strings.Join(failures, "; "))
+	}
+	return result, nil
+}

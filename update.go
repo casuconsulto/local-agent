@@ -313,10 +313,6 @@ func (a *agent) proposeUpdate(req updateRequest) (map[string]any, error) {
 	if err := validateUpdateRequest(req, a.currentVersion); err != nil {
 		return refuse(fmt.Errorf("update proposal refused by hard caps: %w", err))
 	}
-	nonce, err := randomBytes(16)
-	if err != nil {
-		return refuse(err)
-	}
 	requestID, err := newRequestID(now)
 	if err != nil {
 		return refuse(err)
@@ -330,31 +326,32 @@ func (a *agent) proposeUpdate(req updateRequest) (map[string]any, error) {
 		NodeID: a.cfg.NodeName, Rollback: req.Rollback,
 		URL: req.URL, Version: req.Version, ZipSHA256: req.ZipSHA256,
 	}
+	reqCopy := req
 	p := &pendingProposal{
-		requestID: requestID, kind: "update", update: upd, nonce: nonce,
-		expiresAt: upd.ExpiresAt,
+		requestID: requestID, kind: "update", update: upd, updateReq: &reqCopy,
 	}
 	if err := a.audit.append(auditEntry{
 		Event: "proposal_created", Caller: a.cfg.TokenID, Result: "ok",
 		Reason: upd.summary(),
 		Args: map[string]any{
 			"kind": "update", "request_id": requestID,
-			"canonical_hash":      upd.canonicalHash(),
-			"version":             upd.Version,
-			"current_version":     upd.CurrentVersion,
-			"url":                 upd.URL,
-			"zip_sha256":          upd.ZipSHA256,
-			"exe_sha256":          upd.ExeSHA256,
-			"rollback":            upd.Rollback,
-			"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+			"canonical_hash":  upd.canonicalHash(),
+			"version":         upd.Version,
+			"current_version": upd.CurrentVersion,
+			"url":             upd.URL,
+			"zip_sha256":      upd.ZipSHA256,
+			"exe_sha256":      upd.ExeSHA256,
+			"rollback":        upd.Rollback,
 		},
 	}); err != nil {
 		return nil, errors.New("audit log unwritable; update proposal refused (fail closed)")
 	}
-	s.pending = p
+	view, err := a.enqueueLocked(p, now)
+	if err != nil {
+		return refuse(err)
+	}
 	s.proposeTimes = append(s.proposeTimes, now)
-	a.kickRelay()
-	return a.updateProposalViewLocked(p), nil
+	return view, nil
 }
 
 // updateProposalViewLocked is what update_propose returns and the
@@ -429,7 +426,7 @@ func (a *agent) applySignedUpdateLocked(msg signedMessage, p *pendingProposal, a
 	if msg.Update == nil {
 		return burn("refused", errors.New("signed update carries no update object"))
 	}
-	if msg.Proposal != nil || msg.Exec != nil || msg.SSH != nil {
+	if msg.Proposal != nil || msg.Exec != nil || msg.SSH != nil || msg.CapOverride != nil {
 		return burn("refused", errors.New("signed update also carries a grant/exec object; ambiguous kinds refuse"))
 	}
 	signed := msg.Update

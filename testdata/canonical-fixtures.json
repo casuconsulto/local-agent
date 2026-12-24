@@ -445,5 +445,53 @@
       "input": "D:\\Scratch\\Sub Dir\\file.txt",
       "normalized": "d:/scratch/sub dir/file.txt"
     }
+  ],
+  "cap_override_vectors": [
+    {
+      "name": "admit-blocked-ssh-max2",
+      "cap_override": {
+        "action": "cap_override",
+        "admit_request_id": "req-20261223-233600-a1b2c3d4e5f6",
+        "expires_at": "2026-12-24T03:36:00Z",
+        "id": "override-20261223-233600-0123456789ab",
+        "issued_at": "2026-12-23T23:36:00Z",
+        "max_live_ssh": 2,
+        "node_id": "flyusa-32"
+      },
+      "canonical_bytes": "{\"action\":\"cap_override\",\"admit_request_id\":\"req-20261223-233600-a1b2c3d4e5f6\",\"expires_at\":\"2026-12-24T03:36:00Z\",\"id\":\"override-20261223-233600-0123456789ab\",\"issued_at\":\"2026-12-23T23:36:00Z\",\"max_live_ssh\":2,\"node_id\":\"flyusa-32\"}",
+      "canonical_sha256": "b47b4ed69cfdf580d334050ef18e03ea99e5d16228c73a9196bfa062df65fa18",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "tbYI1Y8xlZDoRhBSwmYzMNsauUQqIMnrGjBZpLD4WoA"
+    },
+    {
+      "name": "admit-blocked-ssh-max4",
+      "cap_override": {
+        "action": "cap_override",
+        "admit_request_id": "req-20261223-234000-001122334455",
+        "expires_at": "2026-12-24T03:40:00Z",
+        "id": "override-20261223-234000-fedcba987654",
+        "issued_at": "2026-12-23T23:40:00Z",
+        "max_live_ssh": 4,
+        "node_id": "flyusa-32"
+      },
+      "canonical_bytes": "{\"action\":\"cap_override\",\"admit_request_id\":\"req-20261223-234000-001122334455\",\"expires_at\":\"2026-12-24T03:40:00Z\",\"id\":\"override-20261223-234000-fedcba987654\",\"issued_at\":\"2026-12-23T23:40:00Z\",\"max_live_ssh\":4,\"node_id\":\"flyusa-32\"}",
+      "canonical_sha256": "be762e2a86b8fe0b5f0d0f08e77ac1477ebcf781a1520bc6151003bc684a044f",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "node_id": "flyusa-32",
+      "challenge_b64url": "arbFuoPap2EUDF_xAopyUGN3_70habFIKaPooBKqprM"
+    }
+  ],
+  "cancel_vectors": [
+    {
+      "name": "cancel-queued",
+      "request_id": "req-20261223-233600-a1b2c3d4e5f6",
+      "issued_at": "2026-12-23T23:36:00Z",
+      "node_id": "flyusa-32",
+      "canonical_bytes": "{\"action\":\"cancel_proposal\",\"issued_at\":\"2026-12-23T23:36:00Z\",\"node_id\":\"flyusa-32\",\"request_id\":\"req-20261223-233600-a1b2c3d4e5f6\"}",
+      "canonical_sha256": "e6788e36fa8f1f0339d1239a6ec758aa6849a0ec5d860d201ec44f1d71f02e09",
+      "nonce_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "challenge_b64url": "GwzWnuzDPyqyEXMGtcDlHRn8XdVD1mHoSsYed28BRHw"
+    }
   ]
 }

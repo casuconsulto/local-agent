@@ -290,9 +290,9 @@ func TestExecJobLifecycle(t *testing.T) {
 	t.Setenv("EXEC_TEST_MARKER", "marker-yes")
 	t.Setenv("EXEC_TEST_SECRET", "should-not-leak")
 
-	// R mode: 14 tools, exec_propose + ssh_propose present, job tools absent and refusing.
+	// R mode: 15 tools, exec_propose + ssh_propose present, job tools absent and refusing.
 	names := rig.toolNames(t)
-	if len(names) != 14 || !names["exec_propose"] || names["exec_start"] || names["exec_status"] {
+	if len(names) != 15 || !names["exec_propose"] || names["exec_start"] || names["exec_status"] {
 		t.Fatalf("R tool list: %v", names)
 	}
 	if _, _, err := rig.agent.callTool(context.Background(), "exec_start", map[string]any{
@@ -303,7 +303,7 @@ func TestExecJobLifecycle(t *testing.T) {
 
 	grant := issueExecLocal(t, rig, probeRequest(rig, script))
 	names = rig.toolNames(t)
-	if len(names) != 18 || !names["exec_start"] || !names["exec_status"] || !names["exec_output"] || !names["exec_kill"] {
+	if len(names) != 19 || !names["exec_start"] || !names["exec_status"] || !names["exec_output"] || !names["exec_kill"] {
 		t.Fatalf("tool list under exec grant: %v", names)
 	}
 	if names["file_delete"] || names["file_write"] {
@@ -477,7 +477,7 @@ func TestExecKillAndRevoke(t *testing.T) {
 	if view := waitJob(t, rig, j2["job_id"].(string), 15*time.Second); view["state"] != "killed" || view["kill_reason"] != "revoke" {
 		t.Fatalf("revoke-killed view: %v", view)
 	}
-	if names := rig.toolNames(t); len(names) != 14 || names["exec_start"] {
+	if names := rig.toolNames(t); len(names) != 15 || names["exec_start"] {
 		t.Fatalf("tools after revoke: %v", names)
 	}
 
@@ -531,7 +531,7 @@ func TestExecGrantExpiryJobSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitJob(t, rig, j["job_id"].(string), 15*time.Second)
-	if names := rig.toolNames(t); len(names) != 14 || names["exec_status"] {
+	if names := rig.toolNames(t); len(names) != 15 || names["exec_status"] {
 		t.Fatalf("tools after job ended past expiry: %v", names)
 	}
 }
@@ -567,15 +567,32 @@ func TestExecProposalSignedApproval(t *testing.T) {
 		view["proposal"] == nil || view["canonical_bytes"] == "" || view["challenge_b64url"] == "" {
 		t.Fatalf("exec proposal view: %v", view)
 	}
-	// proposal alone exposes no job tools; one pending across kinds.
-	if names := rig.toolNames(t); len(names) != 14 || names["exec_start"] {
+	// proposal alone exposes no job tools; one signable across
+	// kinds, others queue fifo without a nonce (phase 3.6).
+	if names := rig.toolNames(t); len(names) != 15 || names["exec_start"] {
 		t.Fatalf("proposal exposed tools: %v", names)
 	}
-	if _, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"}); err == nil {
-		t.Fatal("grant proposal accepted while exec pending")
+	resetProposalRate(rig)
+	queuedGrant, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"})
+	if err != nil {
+		t.Fatalf("grant proposal while exec signable: %v", err)
 	}
-	if _, err := rig.agent.proposeUpdate(validUpdateRequest()); err == nil {
-		t.Fatal("update proposal accepted while exec pending")
+	if queuedGrant["status"] != "queued" || queuedGrant["nonce_b64url"] != nil {
+		t.Fatalf("queued grant view: %v", queuedGrant)
+	}
+	resetProposalRate(rig)
+	rig.agent.currentVersion = testCurrentVersion
+	queuedUpdate, err := rig.agent.proposeUpdate(validUpdateRequest())
+	if err != nil {
+		t.Fatalf("update proposal while exec signable: %v", err)
+	}
+	if queuedUpdate["status"] != "queued" || queuedUpdate["position"] != 2 {
+		t.Fatalf("queued update view: %v", queuedUpdate)
+	}
+	for _, queued := range []map[string]any{queuedGrant, queuedUpdate} {
+		if _, err := rig.agent.cancelQueuedProposal(queued["request_id"].(string), "test cleanup"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	pending := rig.agent.approve.pending
 	signed := cloneExecGrant(pending.exec)

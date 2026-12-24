@@ -113,15 +113,15 @@ func TestToolsListHasZeroWriteTools(t *testing.T) {
 		t.Fatalf("tools/list http %d", status)
 	}
 	tools := resp["result"].(map[string]any)["tools"].([]any)
-	// R mode: 9 reads + grant_propose/grant_status/update_propose/
-	// exec_propose/ssh_propose (phases 2b/2b.2/3/3.5; a proposal
-	// exposes and issues nothing).
+	// R mode: 9 reads + grant_propose/grant_status/proposal_cancel/
+	// update_propose/exec_propose/ssh_propose (phases
+	// 2b/2b.2/3/3.5/3.6; a proposal exposes and issues nothing).
 	// zero write tools.
 	want := map[string]bool{
 		"health": true, "system_info": true, "disk_usage": true,
 		"dir_list": true, "file_read": true, "file_stat": true,
 		"process_list": true, "service_list": true, "diagnose": true,
-		"grant_propose": true, "grant_status": true, "update_propose": true,
+		"grant_propose": true, "grant_status": true, "proposal_cancel": true, "update_propose": true,
 		"exec_propose": true, "ssh_propose": true,
 	}
 	if len(tools) != len(want) {

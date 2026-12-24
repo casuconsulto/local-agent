@@ -764,17 +764,14 @@ func (a *agent) proposeExecOrigin(req execRequest, intentID string) (map[string]
 	if err != nil {
 		return refuse(fmt.Errorf("exec proposal refused by hard caps: %w", err), false)
 	}
-	nonce, err := randomBytes(16)
-	if err != nil {
-		return refuse(err, true)
-	}
 	requestID, err := newRequestID(now)
 	if err != nil {
 		return refuse(err, true)
 	}
+	reqCopy := req
 	p := &pendingProposal{
-		requestID: requestID, kind: "exec", exec: g, nonce: nonce,
-		expiresAt: now.Add(proposalExpiry), intentID: intentID,
+		requestID: requestID, kind: "exec", exec: g, execReq: &reqCopy,
+		intentID: intentID,
 	}
 	progs := make([]string, len(g.Entries))
 	for i, e := range g.Entries {
@@ -782,13 +779,11 @@ func (a *agent) proposeExecOrigin(req execRequest, intentID string) (map[string]
 	}
 	args := map[string]any{
 		"kind": "exec", "request_id": requestID, "source": source,
-		"canonical_hash":      g.canonicalHash(),
-		"programs":            strings.Join(progs, ","),
-		"cwd":                 g.Cwd,
-		"max_job_seconds":     g.MaxJobSeconds,
-		"max_concurrent":      g.MaxConcurrent,
-		"grant_expires_at":    g.ExpiresAt.UTC().Format(time.RFC3339),
-		"proposal_expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+		"canonical_hash":  g.canonicalHash(),
+		"programs":        strings.Join(progs, ","),
+		"cwd":             g.Cwd,
+		"max_job_seconds": g.MaxJobSeconds,
+		"max_concurrent":  g.MaxConcurrent,
 	}
 	if intentID != "" {
 		args["intent_id"] = intentID
@@ -802,10 +797,12 @@ func (a *agent) proposeExecOrigin(req execRequest, intentID string) (map[string]
 			transient: true,
 		}
 	}
-	s.pending = p
+	view, err := a.enqueueLocked(p, now)
+	if err != nil {
+		return refuse(err, true)
+	}
 	s.proposeTimes = append(s.proposeTimes, now)
-	a.kickRelay()
-	return a.execProposalViewLocked(p), nil
+	return view, nil
 }
 
 // execProposalViewLocked is what exec_propose returns and the relay
@@ -901,7 +898,7 @@ func (a *agent) applySignedExecLocked(msg signedMessage, p *pendingProposal, ap 
 	if msg.Exec == nil {
 		return burn("refused", errors.New("signed exec approval carries no exec object"))
 	}
-	if msg.Proposal != nil || msg.Update != nil || msg.SSH != nil {
+	if msg.Proposal != nil || msg.Update != nil || msg.SSH != nil || msg.CapOverride != nil {
 		return burn("refused", errors.New("signed exec approval also carries a grant/update object; ambiguous kinds refuse"))
 	}
 	signed := msg.Exec

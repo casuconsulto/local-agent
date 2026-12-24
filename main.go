@@ -465,7 +465,7 @@ func cmdGrants(args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(resp.Grants) == 0 && len(resp.ExecGrants) == 0 && resp.SSHGrant == nil {
+	if len(resp.Grants) == 0 && len(resp.ExecGrants) == 0 && len(resp.SSHGrants) == 0 && resp.SSHGrant == nil {
 		fmt.Println("no live grants; agent is in R mode")
 		return nil
 	}
@@ -475,8 +475,11 @@ func cmdGrants(args []string) error {
 			g.ExpiresAt.Local().Format("15:04:05"),
 			strings.Join(g.Paths, ","), g.Reason)
 	}
-	if resp.SSHGrant != nil {
-		g := resp.SSHGrant
+	sshGrants := resp.SSHGrants
+	if len(sshGrants) == 0 && resp.SSHGrant != nil {
+		sshGrants = []*sshGrant{resp.SSHGrant}
+	}
+	for _, g := range sshGrants {
 		fmt.Printf("%s  ssh  expires=%s  user=%s  cwd=%s  fingerprint=%s  reason=%q\n",
 			g.ID, g.ExpiresAt.Local().Format("15:04:05"), g.User, g.Cwd, g.fingerprint(), g.Reason)
 	}

@@ -32,7 +32,7 @@
 // entry runs real node + output, exact replay refused, kind
 // confusion both ways (signed exec vs grant pending, signed grant
 // vs exec pending), signed revoke-all kills the running sleeper and
-// the exec tools vanish (14, mode R), audit chain + arc.
+// the exec tools vanish (15, mode R), audit chain + arc.
 //
 // usage: node integration/phase3-exec-proof.mjs [--bin path]
 //        [--approve-dir path] [--go path] [--keep]
@@ -449,8 +449,8 @@ try {
   }
   const execTools = ["exec_start", "exec_status", "exec_output", "exec_kill"];
   const names0 = await toolNames();
-  check("R mode: 14 tools incl exec_propose + ssh_propose, zero exec job/write tools",
-    names0.length === 14 && names0.includes("exec_propose") && names0.includes("ssh_propose") &&
+  check("R mode: 15 tools incl exec_propose + ssh_propose, zero exec job/write tools",
+    names0.length === 15 && names0.includes("exec_propose") && names0.includes("ssh_propose") &&
     !names0.includes("ssh_revoke") &&
     execTools.every((t) => !names0.includes(t)) && !names0.includes("file_delete"),
     names0.join(","));
@@ -522,8 +522,8 @@ try {
     const r = await callTool("exec_propose", a);
     check(name, r.isError === true, JSON.stringify(r).slice(0, 200));
   }
-  check("cap refusals left nothing pending, still 14 tools",
-    (await statusOf("")).status !== "pending" && (await toolNames()).length === 14);
+  check("cap refusals left nothing pending, still 15 tools",
+    (await statusOf("")).status !== "pending" && (await toolNames()).length === 15);
 
   let lastProposalAt = 0;
   async function propose(tool, argsObj) {
@@ -565,8 +565,8 @@ try {
       b64url(sha256(challengeInput(payloadA.canonical_bytes,
         b64urlDecode(payloadA.nonce_b64url), NODE))) === payloadA.challenge_b64url);
   }
-  check("exec_propose alone exposes nothing: 14 tools, mode R, exec_start refuses",
-    (await toolNames()).length === 14 && (await healthz()).mode === "R" &&
+  check("exec_propose alone exposes nothing: 15 tools, mode R, exec_start refuses",
+    (await toolNames()).length === 15 && (await healthz()).mode === "R" &&
     (await callTool("exec_start", { entry_index: 0, confirm: true, reason: "pending probe" })).isError === true);
   const stPending = await statusOf(pA.request_id);
   check("grant_status reports pending exec with grant id + cwd",
@@ -748,12 +748,12 @@ try {
   // status/output/kill stay exposed while the killed job's exit is
   // still being reaped; wait for the vanish, bounded.
   let namesAfter = await toolNames();
-  for (let i = 0; i < 40 && namesAfter.length !== 14; i++) {
+  for (let i = 0; i < 40 && namesAfter.length !== 15; i++) {
     await sleep(500);
     namesAfter = await toolNames();
   }
-  check("revoke-all: exec tools vanish, back to 14, mode R",
-    namesAfter.length === 14 && execTools.every((t) => !namesAfter.includes(t)) &&
+  check("revoke-all: exec tools vanish, back to 15, mode R",
+    namesAfter.length === 15 && execTools.every((t) => !namesAfter.includes(t)) &&
     (await healthz()).mode === "R", namesAfter.join(","));
   // job state after revoke: observe tools are gone, so read the audit
   // arc below; the sleeper must not still be running -- its log must
@@ -808,9 +808,9 @@ try {
         Buffer.from(payloadS.nonce_b64url, "base64url"),
         Buffer.from(NODE, "utf8"),
       ]))) === payloadS.challenge_b64url);
-    check("ssh_propose alone authorizes nothing: managed file empty, 14 tools",
+    check("ssh_propose alone authorizes nothing: managed file empty, 15 tools",
       readFileSync(sshManagedFile, "utf8").trim() === "" &&
-      (await toolNames()).length === 14);
+      (await toolNames()).length === 15);
     const stSpending = await statusOf(pS.request_id);
     check("grant_status reports pending ssh with user + fingerprint",
       stSpending.status === "pending" && stSpending.kind === "ssh" &&
@@ -850,9 +850,9 @@ try {
       { confirm: true, reason: "phase 3.5 proof done" }));
     check("ssh_revoke ends grant", revoked.status === "revoked" && revoked.grant_id === stS.grant_id,
       JSON.stringify(revoked));
-    check("managed line removed by revoke, back to 14 tools, mode R",
+    check("managed line removed by revoke, back to 15 tools, mode R",
       readFileSync(sshManagedFile, "utf8").trim() === "" &&
-      (await toolNames()).length === 14 && (await healthz()).mode === "R");
+      (await toolNames()).length === 15 && (await healthz()).mode === "R");
   }
 
   // audit chain + event arc
