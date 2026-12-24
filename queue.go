@@ -327,8 +327,14 @@ func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]a
 	} else {
 		reason = blockedQueuedAhead
 	}
+	queueState := status
+	if status == "blocked" {
+		queueState = "blocked-on-cap"
+	}
 	view := map[string]any{
 		"status":                  status,
+		"queue_state":             queueState,
+		"queue_position":          position,
 		"kind":                    p.kind,
 		"request_id":              p.requestID,
 		"node_id":                 a.cfg.NodeName,

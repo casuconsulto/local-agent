@@ -716,6 +716,7 @@ func (r *relayClient) attemptIntentClaim(t *trackedIntent, note func(error)) boo
 		"approval_url":        t.approvalURL,
 		"proposal_expires_at": t.proposalExpiresAt.UTC().Format(time.RFC3339),
 		"status":              t.claimStatus,
+		"queue_state":         map[string]string{"blocked": "blocked-on-cap", "queued": "queued", "pending": "admitted"}[t.claimStatus],
 		"queue_position":      t.queuePosition,
 		"blocked_reason":      t.blockedReason,
 	})
