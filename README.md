@@ -90,8 +90,10 @@ in read mode.
   4h), tailnet-source-restricted, no forwarding. one live ssh grant
   at a time by default; the owner can sign a cap override from the
   approval page to admit one specific queued ssh proposal and
-  raise the cap (max 4) until the override expires or the live
-  count falls back to one. each grant has its own key line;
+  raise the cap (max 4) until the override's signed expiry
+  (revoke-all also ends it; the admitted proposal resolving or
+  the live count falling back to one does not). each grant has
+  its own key line;
   expiry or revoke removes that line and kills only sessions
   attributed to that key's fingerprint (unattributed sessions are
   left running and audited; revoke-all is the blunt instrument).

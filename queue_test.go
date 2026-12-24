@@ -90,6 +90,29 @@ func TestCapOverrideCanonicalFixtures(t *testing.T) {
 	}
 }
 
+func assertBlockedBy(t *testing.T, entry map[string]any, wantReason, wantRequestID, wantKind string) map[string]any {
+	t.Helper()
+	if entry["blocked_reason"] != wantReason {
+		t.Fatalf("blocked_reason = %v, want %s (entry %v)", entry["blocked_reason"], wantReason, entry)
+	}
+	by, ok := entry["blocked_by"].(map[string]any)
+	if !ok {
+		t.Fatalf("blocked_by = %v, want object (entry %v)", entry["blocked_by"], entry)
+	}
+	for _, key := range []string{"request_id", "kind", "purpose", "expires_at"} {
+		if _, present := by[key]; !present {
+			t.Fatalf("blocked_by missing %s: %v", key, by)
+		}
+	}
+	if by["request_id"] != wantRequestID || by["kind"] != wantKind {
+		t.Fatalf("blocked_by = %v, want request_id %s kind %s", by, wantRequestID, wantKind)
+	}
+	if by["purpose"] == nil || by["purpose"] == "" || by["expires_at"] == nil || by["expires_at"] == "" {
+		t.Fatalf("blocked_by purpose/expires_at empty: %v", by)
+	}
+	return by
+}
+
 func grantReq(rig *testRig, reason string) grantRequest {
 	return grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 3600, Reason: reason}
 }
@@ -110,6 +133,12 @@ func TestProposalQueueFIFOAndPromotion(t *testing.T) {
 	if second["status"] != "queued" || second["position"] != 1 || second["nonce_b64url"] != nil || second["challenge_b64url"] != nil {
 		t.Fatalf("second view: %v", second)
 	}
+	assertBlockedBy(t, second, blockedSignable, first["request_id"].(string), "grant")
+	queuedEntries := second["queue"].(map[string]any)["queued"].([]map[string]any)
+	if len(queuedEntries) != 1 {
+		t.Fatalf("queued entries: %v", queuedEntries)
+	}
+	assertBlockedBy(t, queuedEntries[0], blockedSignable, first["request_id"].(string), "grant")
 	if st := rig.agent.proposalStatus(second["request_id"].(string)); st["status"] != "queued" {
 		t.Fatalf("queued status: %v", st)
 	}
@@ -190,9 +219,16 @@ func TestQueueDenialCooldownAndExpiry(t *testing.T) {
 	if _, err := rig.agent.processSignedMessage(denialMessage(t, rig, auth, "no"), "relay"); err != nil {
 		t.Fatal(err)
 	}
-	if st := rig.agent.proposalStatus(second["request_id"].(string)); st["status"] != "blocked" || st["blocked_reason"] != blockedOnCooldown {
+	st := rig.agent.proposalStatus(second["request_id"].(string))
+	if st["status"] != "blocked" {
 		t.Fatalf("head during cooldown: %v", st)
 	}
+	by := assertBlockedBy(t, st, blockedOnCooldown, rig.agent.approve.outcome.requestID, "grant")
+	if by["purpose"] != "first" || by["expires_at"] != base.Add(60*time.Second).UTC().Format(time.RFC3339) {
+		t.Fatalf("cooldown blocked_by: %v", by)
+	}
+	cooldownQueued := st["queue"].(map[string]any)["queued"].([]map[string]any)
+	assertBlockedBy(t, cooldownQueued[0], blockedOnCooldown, rig.agent.approve.outcome.requestID, "grant")
 	now = base.Add(61 * time.Second)
 	if st := rig.agent.proposalStatus(second["request_id"].(string)); st["status"] != "pending" {
 		t.Fatalf("head after cooldown: %v", st)
@@ -261,8 +297,12 @@ func TestSSHCapBlockedOverrideAdmission(t *testing.T) {
 		}
 		return view
 	}()
-	if blocked["status"] != "blocked" || blocked["blocked_reason"] != blockedOnCap {
+	if blocked["status"] != "blocked" {
 		t.Fatalf("blocked view: %v", blocked)
+	}
+	by := assertBlockedBy(t, blocked, blockedOnCap, firstGrantID, "ssh")
+	if by["purpose"] != "sequential debug session" {
+		t.Fatalf("cap blocked_by: %v", by)
 	}
 	blockedID := blocked["request_id"].(string)
 	resetProposalRate(rig)
@@ -270,6 +310,13 @@ func TestSSHCapBlockedOverrideAdmission(t *testing.T) {
 	if behind["status"] != "queued" || behind["position"] != 2 {
 		t.Fatalf("behind view: %v", behind)
 	}
+	assertBlockedBy(t, behind, blockedQueuedAhead, blocked["request_id"].(string), "ssh")
+	behindQueued := behind["queue"].(map[string]any)["queued"].([]map[string]any)
+	if len(behindQueued) != 2 {
+		t.Fatalf("queued entries: %v", behindQueued)
+	}
+	assertBlockedBy(t, behindQueued[0], blockedOnCap, firstGrantID, "ssh")
+	assertBlockedBy(t, behindQueued[1], blockedQueuedAhead, blocked["request_id"].(string), "ssh")
 
 	now := time.Now().UTC().Truncate(time.Second)
 	mkOverride := func(id, admit string, max int, issued, expires time.Time) *capOverride {
@@ -371,22 +418,24 @@ func TestSSHCapBlockedOverrideAdmission(t *testing.T) {
 	if len(lines) != 1 || !strings.Contains(lines[0], secondGrantID) {
 		t.Fatalf("lines after scoped revoke: %v", lines)
 	}
-	// live fell back to 1: cap returns, override gone.
-	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 1 {
-		t.Fatalf("cap after fall-back = %d, want 1", capNow)
+	// live fell back to 1, but the signed raise lasts until
+	// its expiry (oz defect Dec 24, 2026): cap stays 2 and
+	// the override stays live.
+	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 2 {
+		t.Fatalf("cap after fall-back = %d, want 2 until override expiry", capNow)
 	}
-	if st := rig.agent.proposalStatus(""); st["queue"].(map[string]any)["cap_override"] != nil {
-		t.Fatalf("cap_override still live: %v", st["queue"])
+	if st := rig.agent.proposalStatus(""); st["queue"].(map[string]any)["cap_override"] == nil {
+		t.Fatalf("cap_override ended early: %v", st["queue"])
 	}
 	entries := auditEvents(t, rig)
-	for _, ev := range []string{"cap_override_issued", "proposal_admitted_by_override", "cap_returned", "cap_override_refused"} {
+	for _, ev := range []string{"cap_override_issued", "proposal_admitted_by_override", "cap_override_refused"} {
 		if !hasAuditEvent(entries, ev) {
 			t.Fatalf("audit missing %s", ev)
 		}
 	}
 }
 
-func TestCapOverrideExpiryDemotesAndDenialReturnsCap(t *testing.T) {
+func TestCapOverrideExpiryDemotesAndDenialKeepsCap(t *testing.T) {
 	rig := newTestRig(t)
 	enableSSH(t, rig)
 	auth := newTestAuthenticator(t, -7)
@@ -434,7 +483,9 @@ func TestCapOverrideExpiryDemotesAndDenialReturnsCap(t *testing.T) {
 		t.Fatal("demotion not audited")
 	}
 
-	// fresh override, then denial: cap returns immediately.
+	// fresh override, then denial of the admitted proposal:
+	// the signed raise stands until its expiry regardless
+	// (oz defect Dec 24, 2026).
 	ov2 := &capOverride{
 		Action: "cap_override", AdmitRequestID: blockedID, ID: "ov-denied",
 		IssuedAt: now, ExpiresAt: now.Add(time.Hour), MaxLiveSSH: 3,
@@ -446,11 +497,63 @@ func TestCapOverrideExpiryDemotesAndDenialReturnsCap(t *testing.T) {
 	if _, err := rig.agent.processSignedMessage(denialMessage(t, rig, auth, "not this one"), "relay"); err != nil {
 		t.Fatal(err)
 	}
-	if rig.agent.sshEffectiveCap(now) != 1 {
-		t.Fatal("cap did not return after admitted denial")
+	if rig.agent.sshEffectiveCap(now) != 3 {
+		t.Fatal("cap ended early after admitted denial")
 	}
 	if st := rig.agent.proposalStatus(blockedID); st["status"] != "denied" {
 		t.Fatalf("denied status: %v", st)
+	}
+	// past the denial cooldown, ssh proposals are signable
+	// under the raised cap with no fresh override: live
+	// 1 -> 2 -> 3, then the next blocks at cap 3.
+	now = now.Add(61 * time.Second)
+	for live := 2; live <= 3; live++ {
+		resetProposalRate(rig)
+		view, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if view["status"] != "pending" {
+			t.Fatalf("ssh under raised cap after denial: %v", view)
+		}
+		approveSSHProposal(t, rig, auth)
+		if got := len(rig.agent.liveSSHGrants()); got != live {
+			t.Fatalf("live = %d, want %d", got, live)
+		}
+	}
+	resetProposalRate(rig)
+	blocked3, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked3["status"] != "blocked" {
+		t.Fatalf("ssh at raised cap 3: %v", blocked3)
+	}
+	// a fresh override supersedes the live one to raise
+	// further, even though its admitted proposal was denied.
+	ov3 := &capOverride{
+		Action: "cap_override", AdmitRequestID: blocked3["request_id"].(string), ID: "ov-supersede-after-denial",
+		IssuedAt: now, ExpiresAt: now.Add(10 * time.Minute), MaxLiveSSH: 4,
+		NodeID: rig.agent.cfg.NodeName,
+	}
+	if _, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, ov3), "relay"); err != nil {
+		t.Fatal(err)
+	}
+	approveSSHProposal(t, rig, auth)
+	if got := len(rig.agent.liveSSHGrants()); got != 4 {
+		t.Fatalf("live after supersede = %d, want 4", got)
+	}
+	// signed expiry is what ends the raise; live grants run on.
+	now = now.Add(11 * time.Minute)
+	st = rig.agent.proposalStatus("")
+	if rig.agent.sshEffectiveCap(now) != 1 {
+		t.Fatal("cap did not return at override expiry")
+	}
+	if st["queue"].(map[string]any)["cap_override"] != nil {
+		t.Fatalf("cap_override past expiry: %v", st["queue"])
+	}
+	if got := len(rig.agent.liveSSHGrants()); got != 4 {
+		t.Fatalf("override expiry killed live grants: %d", got)
 	}
 }
 
@@ -578,7 +681,7 @@ func TestQueueStatePayloadShape(t *testing.T) {
 	if len(queued) != 1 || queued[0]["blocked_reason"] != blockedOnCap || queued[0]["position"] != 1 {
 		t.Fatalf("queued: %v", queued)
 	}
-	for _, key := range []string{"request_id", "kind", "purpose", "position", "blocked_reason", "expires_at", "fingerprint"} {
+	for _, key := range []string{"request_id", "kind", "purpose", "position", "blocked_reason", "blocked_by", "expires_at", "fingerprint"} {
 		if _, present := queued[0][key]; !present {
 			t.Fatalf("queued entry missing %s: %v", key, queued[0])
 		}
@@ -586,6 +689,8 @@ func TestQueueStatePayloadShape(t *testing.T) {
 	if queued[0]["fingerprint"] == nil || queued[0]["fingerprint"] == "" {
 		t.Fatalf("queued ssh fingerprint: %v", queued[0])
 	}
+	assertBlockedBy(t, queued[0], blockedOnCap, live[0]["id"].(string), "ssh")
+	assertBlockedBy(t, payload, blockedOnCap, live[0]["id"].(string), "ssh")
 	// json round-trip keeps the contract shape (relay wire).
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -709,14 +814,173 @@ func TestCapOverrideSupersedeRaisesFurther(t *testing.T) {
 	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 3 {
 		t.Fatalf("cap = %d, want 3", capNow)
 	}
-	// fall back to 1: cap returns.
+	// fall back to 1 live: the signed raise still stands
+	// until its expiry (oz defect Dec 24, 2026).
 	for _, g := range rig.agent.liveSSHGrants()[:2] {
 		if _, _, err := rig.agent.endSSHGrantByID(g.ID, "revoked", "test", "done", false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rig.agent.promoteQueue()
+	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 3 {
+		t.Fatalf("cap after fall-back = %d, want 3 until override expiry", capNow)
+	}
+	// and the next ssh proposal is signable under the raised
+	// cap, not blocked-on-cap.
+	resetProposalRate(rig)
+	next, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next["status"] != "pending" || next["nonce_b64url"] == nil {
+		t.Fatalf("next ssh under raised cap: %v", next)
+	}
+}
+
+// oz defect Dec 24, 2026: "if i have already signed one, it
+// shouldn't be taking up a signable slot. it's already been
+// signed. it should be in a different slot and the signable
+// slot should be free" — and the cap raise oz signed for a
+// duration lasts that duration, not until the live count
+// falls back to the default.
+func TestCapOverridePersistsAndSignableFrees(t *testing.T) {
+	rig := newTestRig(t)
+	enableSSH(t, rig)
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	ssh := func(reason string) map[string]any {
+		t.Helper()
+		resetProposalRate(rig)
+		req := sshReq(rig, testSSHKey(t))
+		req.Reason = reason
+		view, err := rig.agent.proposeSSH(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	override := func(id, admit string, max int) {
+		t.Helper()
+		ov := &capOverride{
+			Action: "cap_override", AdmitRequestID: admit, ID: id,
+			IssuedAt: now, ExpiresAt: now.Add(2 * time.Hour), MaxLiveSSH: max,
+			NodeID: rig.agent.cfg.NodeName,
+		}
+		if _, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, ov), "relay"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first := ssh("first session")
+	if first["status"] != "pending" {
+		t.Fatalf("first ssh: %v", first)
+	}
+	firstGrantID := approveSSHProposal(t, rig, auth)["grant_id"].(string)
+
+	second := ssh("second session")
+	if second["status"] != "blocked" {
+		t.Fatalf("second ssh at cap 1: %v", second)
+	}
+	assertBlockedBy(t, second, blockedOnCap, firstGrantID, "ssh")
+	resetProposalRate(rig)
+	behind := propose(t, rig, grantReq(rig, "behind ssh"))
+	assertBlockedBy(t, behind, blockedQueuedAhead, second["request_id"].(string), "ssh")
+
+	override("ov-persist", second["request_id"].(string), 2)
+	// admitted ssh is signable; the grant behind now waits on
+	// the signable slot, named.
+	if st := rig.agent.proposalStatus(behind["request_id"].(string)); st["status"] != "queued" {
+		t.Fatalf("behind after admission: %v", st)
+	} else {
+		assertBlockedBy(t, st, blockedSignable, second["request_id"].(string), "ssh")
+	}
+	approveSSHProposal(t, rig, auth)
+	// signing moved second signable -> live grant; the signable
+	// slot freed immediately for the queued grant.
+	pending := rig.agent.approve.pending
+	if pending == nil || pending.requestID != behind["request_id"] {
+		t.Fatalf("signable slot did not free on signing: %+v", pending)
+	}
+	if got := len(rig.agent.liveSSHGrants()); got != 2 {
+		t.Fatalf("live = %d, want 2", got)
+	}
+	signed := cloneGrant(pending.grant)
+	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
+		t.Fatal(err)
+	}
+	if rig.agent.approve.pending != nil {
+		t.Fatal("signable slot not empty after grant approval")
+	}
+
+	// first grant ends: live falls back to the default cap 1,
+	// but the signed raise (max 2, 2h) must not vanish.
+	if _, _, err := rig.agent.endSSHGrantByID(firstGrantID, "revoked", "test", "done", false); err != nil {
+		t.Fatal(err)
+	}
+	rig.agent.promoteQueue()
+	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 2 {
+		t.Fatalf("cap after fall-back = %d, want 2 until signed expiry", capNow)
+	}
+	// the next ssh proposal is signable under the raised cap,
+	// not blocked-on-cap (the reported defect).
+	third := ssh("third session")
+	if third["status"] != "pending" || third["nonce_b64url"] == nil {
+		t.Fatalf("third ssh under raised cap: %v", third)
+	}
+	approveSSHProposal(t, rig, auth)
+	if got := len(rig.agent.liveSSHGrants()); got != 2 {
+		t.Fatalf("live = %d, want 2", got)
+	}
+	// at the raised cap, the next blocks naming the
+	// earliest-expiring live grant.
+	fourth := ssh("fourth session")
+	if fourth["status"] != "blocked" {
+		t.Fatalf("fourth ssh at cap 2: %v", fourth)
+	}
+	earliest := rig.agent.liveSSHGrants()[0]
+	for _, g := range rig.agent.liveSSHGrants() {
+		if g.ExpiresAt.Before(earliest.ExpiresAt) {
+			earliest = g
+		}
+	}
+	by := assertBlockedBy(t, fourth, blockedOnCap, earliest.ID, "ssh")
+	if by["purpose"] != earliest.Reason ||
+		by["expires_at"] != earliest.ExpiresAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("cap blocked_by: %v, earliest live grant %+v", by, earliest)
+	}
+	// fresh override supersedes the live one to raise further.
+	override("ov-persist-3", fourth["request_id"].(string), 3)
+	approveSSHProposal(t, rig, auth)
+	if got := len(rig.agent.liveSSHGrants()); got != 3 {
+		t.Fatalf("live after supersede = %d, want 3", got)
+	}
+	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 3 {
+		t.Fatalf("cap after supersede = %d, want 3", capNow)
+	}
+	// revoke-all still ends the override (and the grants).
+	nonce, _ := randomBytes(16)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	challenge := challengeFor(revokeCanonicalBytes(rig.agent.cfg.NodeName, issuedAt), nonce, rig.agent.cfg.NodeName)
+	a := auth.assertion(t, challenge)
+	if _, err := rig.agent.processSignedMessage(signedMessage{
+		Kind: "revoke_all", NodeID: rig.agent.cfg.NodeName,
+		IssuedAt: issuedAt.Format(time.RFC3339), Nonce: b64urlEncode(nonce),
+		Assertion: &a,
+	}, "relay"); err != nil {
+		t.Fatal(err)
+	}
 	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 1 {
-		t.Fatalf("cap after fall-back = %d, want 1", capNow)
+		t.Fatalf("cap after revoke-all = %d, want 1", capNow)
+	}
+	if st := rig.agent.proposalStatus(""); st["queue"].(map[string]any)["cap_override"] != nil {
+		t.Fatalf("cap_override after revoke-all: %v", st["queue"])
+	}
+	if got := len(rig.agent.liveSSHGrants()); got != 0 {
+		t.Fatalf("live after revoke-all = %d, want 0", got)
+	}
+	if !hasAuditEvent(auditEvents(t, rig), "cap_returned") {
+		t.Fatal("revoke-all cap return not audited")
 	}
 }

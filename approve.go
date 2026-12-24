@@ -319,6 +319,7 @@ type approveState struct {
 	outcome           *proposalOutcome
 	outcomes          map[string]*proposalOutcome // by request_id, bounded
 	cooldownUntil     time.Time
+	cooldownBy        *blockedBy  // denied proposal behind cooldownUntil, for blocked_by
 	denialTimes       []time.Time // signed denials inside denialLadderWindow
 	proposeTimes      []time.Time
 	enrollment        *enrollmentSession
@@ -489,7 +490,6 @@ func (a *agent) expireSignableLocked(now time.Time) {
 		Reason: "proposal expired unanswered: " + p.summary(),
 		Args:   map[string]any{"kind": p.kind, "request_id": p.requestID, "canonical_hash": p.canonicalHash()},
 	})
-	a.noteAdmittedResolvedLocked(p.requestID, false, now)
 }
 
 func randomBytes(n int) ([]byte, error) {
@@ -857,18 +857,16 @@ func (a *agent) checkSignCountLocked(ap *approver, count uint32) error {
 // processProposalAnswer wraps the answer ceremony: whatever the
 // verdict, a resolved signable proposal promotes the queue head
 // (subject to denial cooldown / ssh cap) before the lock drops,
-// so the next proposal is signable — or visibly blocked —
-// immediately, and an admitted proposal's resolution ends or
-// arms its cap override (queue.go).
+// so signing moves signable -> live grant and the next proposal
+// is signable — or visibly blocked — immediately (oz Dec 24,
+// 2026). a cap override is untouched by resolution: it lives
+// until its signed expiry or revoke-all (queue.go).
 func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[string]any, error) {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	result, err := a.processProposalAnswerLocked(msg, source)
 	now := s.now()
-	if outcome := s.outcomes[msg.RequestID]; outcome != nil {
-		a.noteAdmittedResolvedLocked(msg.RequestID, outcome.status == "approved", now)
-	}
 	a.promoteQueueLocked(now)
 	if result != nil {
 		result["queue"] = a.queueStateLocked(now)
@@ -1012,6 +1010,7 @@ func (a *agent) applyDenialLocked(msg signedMessage, p *pendingProposal, ap *app
 	s.denialTimes = append(kept, now)
 	cooldown := denialCooldownFor(len(s.denialTimes))
 	s.cooldownUntil = now.Add(cooldown)
+	s.cooldownBy = proposalBlocker(p, s.cooldownUntil)
 	a.audit.append(auditEntry{
 		Event: "proposal_denied", Caller: "oz-phone-passkey", Result: "ok",
 		Reason: "oz denied proposal: " + p.summary(),

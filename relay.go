@@ -51,7 +51,8 @@ import (
 //	       live_ssh_grants:[{id, purpose, fingerprint, expires_at,
 //	       user}], signable:{request_id, kind, purpose, expires_at}
 //	       |null, queued:[{request_id, kind, purpose, position,
-//	       blocked_reason, expires_at, fingerprint}],
+//	       blocked_reason, blocked_by:{request_id, kind, purpose,
+//	       expires_at}, expires_at, fingerprint}],
 //	       cap_override|null} — the relay also serves this state
 //	       at GET /page/queue/<node_id> for the approve page queue
 //	       view. when no proposal is signable but the queue head

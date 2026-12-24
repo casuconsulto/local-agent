@@ -33,12 +33,18 @@ import (
 // testdata/canonical-fixtures.json cap_override_vectors). the
 // agent verifies the approver signature like any proposal,
 // admits that one proposal to signable despite the cap, and
-// raises the cap to max_live_ssh until override expiry, until
-// the admitted proposal resolves without approval, or until the
-// live count falls back to 1 after the admitted grant issued —
-// whichever first. admission is not approval: the proposal still
-// needs its own passkey signature over its exact scope. no
-// agent/api-initiated override, no standing raise: expiry
+// raises the cap to max_live_ssh until the override's signed
+// expiry (oz defect ruling Dec 24, 2026: the raise oz signed
+// for a duration lasts that duration — it does not end when
+// the admitted proposal resolves, approved or not, nor when
+// the live count falls back to the default cap; only expiry
+// or revoke-all ends it, and a fresh signed override may
+// supersede a live one to raise the cap further). admission
+// is not approval: the proposal still needs its own passkey
+// signature over its exact scope, and signing it moves it
+// signable -> live grant, freeing the signable slot for the
+// next queued proposal immediately. no agent/api-initiated
+// override, no standing raise past the signed expiry: expiry
 // returns the cap to 1 automatically and never kills a live
 // grant; an admitted-but-unapproved proposal whose override
 // lapses demotes back to blocked head (nonce invalidated).
@@ -106,15 +112,50 @@ func cancelCanonicalBytes(requestID, nodeID string, issuedAt time.Time) []byte {
 		jsonString(issuedAt.UTC().Format(time.RFC3339)), jsonString(nodeID), jsonString(requestID)))
 }
 
-// capOverrideState is a live, verified override. admittedApproved
-// flips when the admitted proposal's own approval issues its
-// grant; from then the override ends when live count falls back
-// to the default cap. before that it ends on expiry or on the
-// admitted proposal resolving any other way.
+// capOverrideState is a live, verified override. it lives
+// until its signed expiry or revoke-all, regardless of how
+// the admitted proposal resolves or how the live count moves
+// (oz defect ruling Dec 24, 2026).
 type capOverrideState struct {
-	override         *capOverride
-	keyName          string
-	admittedApproved bool
+	override *capOverride
+	keyName  string
+}
+
+// blockedBy names the thing a queued proposal is waiting on:
+// the signable proposal, the entry ahead of it, the
+// earliest-expiring live ssh grant at cap, or the denied
+// proposal whose cooldown is running. requestID/expiresAt are
+// nil only when no such entity exists (ssh unavailable, or a
+// cooldown with no recorded denial).
+type blockedBy struct {
+	requestID *string
+	kind      string
+	purpose   string
+	expiresAt *time.Time
+}
+
+func (b *blockedBy) view() map[string]any {
+	if b == nil {
+		return nil
+	}
+	var reqID, expires any
+	if b.requestID != nil {
+		reqID = *b.requestID
+	}
+	if b.expiresAt != nil {
+		expires = b.expiresAt.UTC().Format(time.RFC3339)
+	}
+	return map[string]any{
+		"request_id": reqID,
+		"kind":       b.kind,
+		"purpose":    b.purpose,
+		"expires_at": expires,
+	}
+}
+
+func proposalBlocker(p *pendingProposal, expiresAt time.Time) *blockedBy {
+	id := p.requestID
+	return &blockedBy{requestID: &id, kind: p.kind, purpose: p.purpose(), expiresAt: &expiresAt}
 }
 
 // title is the one-line queue-view label for a proposal.
@@ -166,13 +207,19 @@ func (p *pendingProposal) fingerprintOrNil() any {
 //	{max_live_ssh, live_ssh_grants:[{id, purpose, fingerprint,
 //	 expires_at, user}], signable:{request_id, kind, purpose,
 //	 expires_at}|null, queued:[{request_id, kind, purpose,
-//	 position, blocked_reason, expires_at, fingerprint}],
+//	 position, blocked_reason, blocked_by:{request_id, kind,
+//	 purpose, expires_at}, expires_at, fingerprint}],
 //	 cap_override|null}
 //
 // queued expires_at is the 4h queue-wait expiry; fingerprint
-// and blocked_reason are null when not applicable (non-ssh /
-// merely waiting). cap_override, when live, is the signed
-// override object. caller holds approve.mu.
+// is null for non-ssh. every queued entry carries a
+// blocked_reason and a blocked_by naming its immediate
+// blocker (oz Dec 24, 2026): the signable proposal for the
+// head, the entry ahead for the rest, or — head with no
+// signable active — the earliest-expiring live ssh grant at
+// cap / the denied proposal behind a running cooldown.
+// cap_override, when live, is the signed override object.
+// caller holds approve.mu.
 func (a *agent) queueStateLocked(now time.Time) map[string]any {
 	s := a.approve
 	live := []map[string]any{}
@@ -196,18 +243,22 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 	}
 	queued := []map[string]any{}
 	for i, p := range s.queue {
-		var reason any
-		if i == 0 && s.pending == nil {
-			if r := a.headBlockedReasonLocked(p, now); r != "" {
-				reason = r
-			}
+		reason, by := a.blockedForLocked(i, now)
+		var reasonView any
+		if reason != "" {
+			reasonView = reason
+		}
+		var byView any
+		if by != nil {
+			byView = by.view()
 		}
 		queued = append(queued, map[string]any{
 			"request_id":     p.requestID,
 			"kind":           p.kind,
 			"purpose":        p.purpose(),
 			"position":       i + 1,
-			"blocked_reason": reason,
+			"blocked_reason": reasonView,
+			"blocked_by":     byView,
 			"expires_at":     p.queueExpiresAt.UTC().Format(time.RFC3339),
 			"fingerprint":    p.fingerprintOrNil(),
 		})
@@ -251,6 +302,60 @@ func (a *agent) headBlockedReasonLocked(p *pendingProposal, now time.Time) strin
 		}
 	}
 	return ""
+}
+
+// blockedForLocked names why queue[i] cannot become signable
+// right now and what it is waiting on. the head waits on the
+// signable proposal, or (none signable) on the cap / cooldown
+// / ssh availability; every later entry waits on the entry
+// ahead of it, so the chain names each immediate blocker.
+// ("", nil) only for a head nothing blocks, which
+// promoteQueueLocked promotes before any view is built.
+// caller holds approve.mu.
+func (a *agent) blockedForLocked(i int, now time.Time) (string, *blockedBy) {
+	s := a.approve
+	if i > 0 {
+		ahead := s.queue[i-1]
+		return blockedQueuedAhead, proposalBlocker(ahead, ahead.queueExpiresAt)
+	}
+	if s.pending != nil {
+		return blockedSignable, proposalBlocker(s.pending, s.pending.expiresAt)
+	}
+	head := s.queue[0]
+	switch a.headBlockedReasonLocked(head, now) {
+	case blockedOnCooldown:
+		if s.cooldownBy != nil {
+			by := *s.cooldownBy
+			expires := s.cooldownUntil
+			by.expiresAt = &expires
+			return blockedOnCooldown, &by
+		}
+		expires := s.cooldownUntil
+		return blockedOnCooldown, &blockedBy{
+			kind: blockedOnCooldown, purpose: "denial cooldown", expiresAt: &expires,
+		}
+	case blockedOnCap:
+		var earliest *sshGrant
+		for _, g := range a.liveSSHGrants() {
+			if earliest == nil || g.ExpiresAt.Before(earliest.ExpiresAt) {
+				earliest = g
+			}
+		}
+		if earliest == nil {
+			return blockedOnCap, &blockedBy{kind: "ssh", purpose: "live ssh grants at cap"}
+		}
+		id, expires := earliest.ID, earliest.ExpiresAt
+		return blockedOnCap, &blockedBy{
+			requestID: &id, kind: "ssh", purpose: earliest.Reason, expiresAt: &expires,
+		}
+	case blockedSSHUnavail:
+		_, why := a.sshAvailability()
+		if why == "" {
+			why = "ssh unavailable"
+		}
+		return blockedSSHUnavail, &blockedBy{kind: "ssh", purpose: why}
+	}
+	return "", nil
 }
 
 // enqueueLocked stores a validated proposal: signable
@@ -304,9 +409,11 @@ func boolToInt(b bool) int {
 // queuedViewLocked is what a propose call returns when the
 // proposal queued instead of becoming signable: status queued
 // (or blocked for a head that cannot promote), position,
-// blocked_reason, queue/live/cap state — and deliberately no
-// nonce, challenge, or canonical bytes: a queued proposal is
-// not signable and its grant clock has not started.
+// blocked_reason + blocked_by naming its immediate blocker
+// (same contract as queueStateLocked's queued entries),
+// queue/live/cap state — and deliberately no nonce,
+// challenge, or canonical bytes: a queued proposal is not
+// signable and its grant clock has not started.
 func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]any {
 	s := a.approve
 	position := 0
@@ -316,16 +423,17 @@ func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]a
 		}
 	}
 	reason := ""
+	var by *blockedBy
+	if position > 0 {
+		reason, by = a.blockedForLocked(position-1, now)
+	}
 	status := "queued"
-	if position == 1 && s.pending == nil {
-		reason = a.headBlockedReasonLocked(p, now)
-		if reason != "" {
-			status = "blocked"
-		}
-	} else if s.pending != nil {
-		reason = blockedSignable
-	} else {
-		reason = blockedQueuedAhead
+	if position == 1 && s.pending == nil && reason != "" {
+		status = "blocked"
+	}
+	var byView any
+	if by != nil {
+		byView = by.view()
 	}
 	queueState := status
 	if status == "blocked" {
@@ -341,6 +449,7 @@ func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]a
 		"title":                   p.title(),
 		"position":                position,
 		"blocked_reason":          reason,
+		"blocked_by":              byView,
 		"queued_at":               p.queuedAt.UTC().Format(time.RFC3339),
 		"queued_expires_at":       p.queueExpiresAt.UTC().Format(time.RFC3339),
 		"approval_url":            approvalOrigin + "/?request=" + p.requestID,
@@ -463,7 +572,6 @@ func (a *agent) expireQueueLocked(now time.Time) {
 				"canonical_hash": p.canonicalHash(),
 			},
 		})
-		a.noteAdmittedResolvedLocked(p.requestID, false, now)
 	}
 	// clear the tail so dropped proposals are not retained.
 	for i := len(kept); i < len(s.queue); i++ {
@@ -496,7 +604,7 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 			"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,
 		},
 	})
-	if s.pending != nil && s.pending.requestID == ov.override.AdmitRequestID && !ov.admittedApproved {
+	if s.pending != nil && s.pending.requestID == ov.override.AdmitRequestID {
 		p := s.pending
 		s.pending = nil
 		p.nonce = nil
@@ -518,62 +626,6 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 	}
 }
 
-// noteAdmittedResolvedLocked ends the override when the
-// admitted proposal resolves: approved keeps it until live
-// count falls back to the default cap (checked on grant end);
-// anything else ends it now — the raise was for that one
-// proposal, not a standing raise for the next in queue.
-// caller holds approve.mu.
-func (a *agent) noteAdmittedResolvedLocked(requestID string, approved bool, now time.Time) {
-	s := a.approve
-	if s.override == nil || s.override.override.AdmitRequestID != requestID {
-		return
-	}
-	if approved {
-		s.override.admittedApproved = true
-		a.maybeReturnCapLocked(now)
-		return
-	}
-	ov := s.override
-	s.override = nil
-	a.clearSSHCapOverride()
-	a.audit.append(auditEntry{
-		Event: "cap_returned", Caller: "local-agent", Result: "ok",
-		Reason: fmt.Sprintf("ssh cap returns to %d: admitted proposal %s resolved without approval (override %s)",
-			sshCapDefault, requestID, ov.override.ID),
-		Args: map[string]any{
-			"override_id": ov.override.ID, "admit_request_id": requestID,
-			"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,
-		},
-	})
-}
-
-// maybeReturnCapLocked ends an override whose admitted grant
-// issued and whose live count has fallen back to the default
-// cap. called on ssh grant end and on admission approval.
-// caller holds approve.mu.
-func (a *agent) maybeReturnCapLocked(now time.Time) {
-	s := a.approve
-	if s.override == nil || !s.override.admittedApproved {
-		return
-	}
-	if len(a.liveSSHGrants()) > sshCapDefault {
-		return
-	}
-	ov := s.override
-	s.override = nil
-	a.clearSSHCapOverride()
-	a.audit.append(auditEntry{
-		Event: "cap_returned", Caller: "local-agent", Result: "ok",
-		Reason: fmt.Sprintf("ssh cap returns to %d: live ssh grants fell back to %d (override %s)",
-			sshCapDefault, sshCapDefault, ov.override.ID),
-		Args: map[string]any{
-			"override_id": ov.override.ID, "admit_request_id": ov.override.AdmitRequestID,
-			"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,
-		},
-	})
-}
-
 // promoteQueueLocked is the queue engine, run whenever state
 // changes (resolve, expiry, cancel, ssh grant end, override
 // sweep, relay cycle, status poll): expire queued entries,
@@ -588,7 +640,6 @@ func (a *agent) promoteQueueLocked(now time.Time) {
 	a.sweepOverrideLocked(now)
 	a.expireQueueLocked(now)
 	a.expireSignableLocked(now)
-	a.maybeReturnCapLocked(now)
 	for s.pending == nil && len(s.queue) > 0 {
 		head := s.queue[0]
 		if a.headBlockedReasonLocked(head, now) != "" {
@@ -608,7 +659,6 @@ func (a *agent) promoteQueueLocked(now time.Time) {
 					"kind": head.kind, "request_id": head.requestID, "promotion": true,
 				},
 			})
-			a.noteAdmittedResolvedLocked(head.requestID, false, now)
 			continue
 		}
 		s.pending = head
@@ -624,7 +674,6 @@ func (a *agent) promoteQueue() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a.promoteQueueLocked(s.now())
-	a.maybeReturnCapLocked(s.now())
 }
 
 // cancelQueuedLocked removes one queued entry by request id.
@@ -650,7 +699,6 @@ func (a *agent) cancelQueuedLocked(requestID, caller, reason string, now time.Ti
 				"kind": p.kind, "request_id": p.requestID, "position": i + 1,
 			},
 		})
-		a.noteAdmittedResolvedLocked(p.requestID, false, now)
 		return p
 	}
 	return nil
@@ -847,11 +895,11 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 	if s.override != nil {
 		// a fresh override may supersede a live one only to
 		// raise the cap further for another specific blocked
-		// proposal, and only once the earlier admitted grant
-		// issued (otherwise the earlier admission is still the
-		// one oz is deciding).
-		if !s.override.admittedApproved || ov.MaxLiveSSH <= s.override.override.MaxLiveSSH {
-			return refuse(fmt.Errorf("ssh cap override %s is already live until %s (max_live_ssh %d); a new override must raise the cap further after the admitted grant issued",
+		// proposal (oz Dec 24, 2026). a still-signable admitted
+		// proposal refuses below on the signable slot, so no
+		// separate admitted-state gate is needed.
+		if ov.MaxLiveSSH <= s.override.override.MaxLiveSSH {
+			return refuse(fmt.Errorf("ssh cap override %s is already live until %s (max_live_ssh %d); a new override must raise the cap further",
 				s.override.override.ID, s.override.override.ExpiresAt.UTC().Format(time.RFC3339), s.override.override.MaxLiveSSH))
 		}
 		supersedes = s.override.override.ID
@@ -897,8 +945,8 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 	})
 	a.promoteQueueLocked(now)
 	if s.pending == nil || s.pending.requestID != ov.AdmitRequestID {
-		// promotion refused the head (caps) and the override
-		// ended with it; report that plainly.
+		// promotion refused the head (caps); the signed raise
+		// still stands until its expiry. report that plainly.
 		return map[string]any{
 			"status": "override_admission_failed", "kind": "cap_override",
 			"override_id": ov.ID, "admit_request_id": ov.AdmitRequestID,
