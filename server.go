@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.6.3-phase36-queue"
+const version = "0.6.4-phase37-identity"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`

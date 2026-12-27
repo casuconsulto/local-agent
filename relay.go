@@ -119,6 +119,26 @@ import (
 //	       proposal kind). agent DELETEs the same url after
 //	       processing, success or refusal; the nonce is burned either
 //	       way, so redelivery is harmless but pointless.
+//	       one unsigned exception (approval-card-identity,
+//	       dec 26 2026): when this proposal was a duplicate of
+//	       a question already asked, the relay may instead
+//	       return a coalesced notice {kind:"coalesced",
+//	       request_id, primary_request_id, resolution,
+//	       dedupe_key, ask_count, detail} in this mailbox. it
+//	       is NOT a signed answer and is never processed as
+//	       one: no grant issues from it, no denial cooldown
+//	       starts from it, whatever resolution names (approved
+//	       / denied / expired / still pending on the primary).
+//	       the agent drops the duplicate pending/queued slot,
+//	       audits it plainly, completes any linked intent as
+//	       coalesced, and promotes the next queued proposal.
+//	       narrowing only, so an untrusted relay forging one
+//	       can at worst drop a proposal (it could already
+//	       drop/delay the mailbox) — it can never approve.
+//	       queued proposals' response mailboxes are polled for
+//	       this notice too (a duplicate usually queues behind
+//	       its primary); anything else found there is left in
+//	       place until that proposal becomes signable/head.
 //	POST   {base}/local-agent/relay/v1/enrollments
 //	       body: enrollment payload (enrollment_id, node_id, key_name,
 //	       code_hash (hex sha256 of the normalized one-time code, for
@@ -174,8 +194,12 @@ import (
 //	       proposal for a tracked intent.
 //	POST   {base}/local-agent/relay/v1/intents/{intent_id}/complete
 //	       body: {status, detail} with status approved | denied |
-//	       expired | refused. sent for an invalid/expired intent
-//	       without a proposal (refused/expired + detail), and after
+//	       expired | refused | coalesced (the proposal was a
+//	       duplicate folded into a primary; detail names it and
+//	       its resolution — the primary's own outcome, if it
+//	       has an intent, completes separately). sent for an
+//	       invalid/expired intent without a proposal
+//	       (refused/expired + detail), and after
 //	       a claimed proposal resolves: signed approval, signed
 //	       denial, proposal expiry, refusal (garbage/forged answer,
 //	       nonce burned), or signed revoke-all cancelling it
@@ -390,8 +414,14 @@ func (a *agent) relayNeedsPolling() bool {
 }
 
 type relayWork struct {
-	proposalPayload   map[string]any
-	proposalID        string
+	proposalPayload map[string]any
+	proposalID      string
+	// queuedResponseIDs are the queued proposals behind the
+	// signable/blocked-head one: their response mailboxes are
+	// polled for coalesced notices only (see contract above),
+	// so a duplicate queued behind its primary drops promptly
+	// instead of occupying its slot until promotion.
+	queuedResponseIDs []string
 	enrollmentPayload map[string]any
 	enrollmentID      string
 }
@@ -420,6 +450,11 @@ func (a *agent) snapshotRelayWork() relayWork {
 		head := s.queue[0]
 		w.proposalID = head.requestID
 		w.proposalPayload = a.blockedProposalPayloadLocked(head, now)
+	}
+	for _, p := range s.queue {
+		if p.requestID != w.proposalID {
+			w.queuedResponseIDs = append(w.queuedResponseIDs, p.requestID)
+		}
 	}
 	if s.enrollment != nil && s.enrollment.state == "open" && now.Before(s.enrollment.expiresAt) {
 		w.enrollmentID = s.enrollment.id
@@ -527,8 +562,17 @@ func (r *relayClient) cycle() {
 		case status/100 != 2:
 			note(fmt.Errorf("get proposal response: relay http %d", status))
 		default:
+			// an unsigned coalesced notice is not a signed
+			// answer: peek at kind first so it can never reach
+			// processSignedMessage (where it would refuse as an
+			// unknown kind and strand the duplicate proposal).
+			var probe struct {
+				Kind string `json:"kind"`
+			}
 			var msg signedMessage
-			if err := json.Unmarshal(data, &msg); err != nil {
+			if json.Unmarshal(data, &probe) == nil && probe.Kind == "coalesced" {
+				a.handleCoalescedData(data, work.proposalID)
+			} else if err := json.Unmarshal(data, &msg); err != nil {
 				a.audit.append(auditEntry{
 					Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
 					Reason: "relay proposal response is not a signed message: " + err.Error(),
@@ -545,6 +589,10 @@ func (r *relayClient) cycle() {
 			r.do(http.MethodDelete, path, nil) // ack, best effort
 		}
 	}
+	// queued duplicates: poll their mailboxes for coalesced
+	// notices only. runs after the main mailbox so a drop there
+	// promoting a queued duplicate is still caught this cycle.
+	r.pollQueuedCoalesced(work.queuedResponseIDs, note)
 	if work.enrollmentPayload != nil {
 		// re-post every cycle, same healing contract as proposals.
 		status, _, err := r.do(http.MethodPost, relayPathPrefix+"/enrollments", work.enrollmentPayload)
@@ -620,6 +668,193 @@ func (r *relayClient) cycle() {
 	// pickup then sees the true pending slot.
 	r.processIntents(note)
 	r.noteError(firstErr)
+}
+
+// --- coalesced duplicate notices (unsigned, narrowing only) ---
+
+// coalescedNotice is the relay's unsigned word that a proposal
+// was a duplicate of a question already asked and folded into
+// the primary request. resolution names the primary's state
+// (approved | denied | expired | pending | …) as information
+// only: the handling is identical whatever it says — drop the
+// duplicate slot, issue nothing, start no cooldown, re-ask
+// nothing. the primary's own signed answer (if it is ours)
+// arrives through its own mailbox and is the only thing that
+// can issue or deny.
+type coalescedNotice struct {
+	Kind             string `json:"kind"`
+	RequestID        string `json:"request_id"`
+	PrimaryRequestID string `json:"primary_request_id"`
+	Resolution       string `json:"resolution"`
+	DedupeKey        string `json:"dedupe_key"`
+	AskCount         int    `json:"ask_count"`
+	Detail           string `json:"detail"`
+}
+
+// handleCoalescedData parses one coalesced notice body from a
+// proposal response mailbox and applies it. extra fields (an
+// assertion, a proposal object, anything signed-looking) are
+// ignored by construction: the notice struct has nowhere to
+// put them, and nothing here verifies or issues. a body that
+// does not parse as a notice is refused and audited; the caller
+// DELETE-acks either way so it is not re-audited every cycle.
+func (a *agent) handleCoalescedData(data []byte, mailboxID string) bool {
+	var notice coalescedNotice
+	if err := json.Unmarshal(data, &notice); err != nil {
+		a.audit.append(auditEntry{
+			Event: "proposal_coalesced_refused", Caller: "relay", Result: "refused",
+			Reason: "relay coalesced notice does not parse: " + err.Error(),
+			Args:   map[string]any{"source": "relay", "request_id": mailboxID},
+		})
+		return false
+	}
+	return a.processCoalescedNotice(notice, mailboxID)
+}
+
+// pollQueuedCoalesced checks queued proposals' response
+// mailboxes for coalesced notices. anything else found there
+// (a signed answer cannot exist for a queued proposal — no
+// nonce was ever minted) is left in place, unjudged, until
+// that proposal becomes the signable/blocked head and its
+// mailbox is read by the main path.
+func (r *relayClient) pollQueuedCoalesced(ids []string, note func(error)) {
+	for _, id := range ids {
+		path := relayPathPrefix + "/proposals/" + url.PathEscape(id) + "/response"
+		status, data, err := r.do(http.MethodGet, path, nil)
+		switch {
+		case err != nil:
+			note(fmt.Errorf("get queued proposal response: %w", err))
+		case status == http.StatusNotFound:
+			// no notice; the normal case
+		case status/100 != 2:
+			note(fmt.Errorf("get queued proposal response: relay http %d", status))
+		default:
+			var probe struct {
+				Kind string `json:"kind"`
+			}
+			if json.Unmarshal(data, &probe) != nil || probe.Kind != "coalesced" {
+				continue
+			}
+			r.agent.handleCoalescedData(data, id)
+			r.do(http.MethodDelete, path, nil) // ack, best effort
+		}
+	}
+}
+
+func capNoticeText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
+}
+
+// processCoalescedNotice drops the duplicate proposal named by
+// an unsigned relay notice from its pending/queued slot,
+// records a coalesced outcome (which completes any linked
+// intent as coalesced on this cycle's intent pass), audits it
+// plainly, and promotes the next queued proposal. returns true
+// when a slot was dropped. a malformed notice (request_id not
+// matching its mailbox, no distinct primary named, negative
+// ask_count) drops nothing: without a named primary the
+// question would be lost, not coalesced. a notice for an
+// unknown or already-resolved proposal also drops nothing and
+// never overwrites the recorded outcome — a late notice cannot
+// un-approve or un-deny anything.
+func (a *agent) processCoalescedNotice(notice coalescedNotice, mailboxID string) bool {
+	refuse := func(reason string) bool {
+		a.audit.append(auditEntry{
+			Event: "proposal_coalesced_refused", Caller: "relay", Result: "refused",
+			Reason: reason,
+			Args: map[string]any{
+				"source": "relay", "request_id": mailboxID,
+				"primary_request_id": notice.PrimaryRequestID,
+			},
+		})
+		return false
+	}
+	if notice.Kind != "coalesced" {
+		return refuse(fmt.Sprintf("coalesced notice kind %q is not coalesced", notice.Kind))
+	}
+	if notice.RequestID != "" && notice.RequestID != mailboxID {
+		return refuse(fmt.Sprintf("coalesced notice names request %q but arrived in %q's mailbox; dropping neither",
+			notice.RequestID, mailboxID))
+	}
+	if !validIntentID(notice.PrimaryRequestID) || notice.PrimaryRequestID == mailboxID {
+		return refuse(fmt.Sprintf("coalesced notice for %q names no distinct primary request (%q); proposal left in place",
+			mailboxID, notice.PrimaryRequestID))
+	}
+	if notice.AskCount < 0 {
+		return refuse(fmt.Sprintf("coalesced notice for %q carries negative ask_count %d; proposal left in place",
+			mailboxID, notice.AskCount))
+	}
+	resolution := capNoticeText(notice.Resolution, 64)
+	dedupeKey := capNoticeText(notice.DedupeKey, 128)
+	detail := capNoticeText(notice.Detail, 512)
+
+	s := a.approve
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	a.promoteQueueLocked(now)
+	var dropped *pendingProposal
+	wasSignable := false
+	queuePosition := 0
+	if s.pending != nil && s.pending.requestID == mailboxID {
+		dropped, wasSignable = s.pending, true
+		s.pending = nil
+	} else {
+		for i, p := range s.queue {
+			if p.requestID == mailboxID {
+				dropped, queuePosition = p, i+1
+				s.queue = append(s.queue[:i], s.queue[i+1:]...)
+				break
+			}
+		}
+	}
+	if dropped == nil {
+		a.audit.append(auditEntry{
+			Event: "proposal_coalesced", Caller: "relay", Result: "ok",
+			Reason: fmt.Sprintf("coalesced notice for %s into primary %s (primary resolution: %s), but no pending/queued proposal matches; nothing dropped, recorded outcome stands",
+				mailboxID, notice.PrimaryRequestID, resolution),
+			Args: map[string]any{
+				"source": "relay", "request_id": mailboxID,
+				"primary_request_id": notice.PrimaryRequestID,
+				"resolution":         resolution, "dedupe_key": dedupeKey,
+				"ask_count": notice.AskCount, "dropped": false,
+			},
+		})
+		return false
+	}
+	outcomeDetail := fmt.Sprintf("duplicate proposal coalesced into primary %s (primary resolution: %s, ask_count %d); dropped without issuing anything — unsigned relay notice, not an approval",
+		notice.PrimaryRequestID, resolution, notice.AskCount)
+	if detail != "" {
+		outcomeDetail += ": " + detail
+	}
+	s.setOutcomeLocked(&proposalOutcome{
+		requestID: dropped.requestID, status: "coalesced", kind: dropped.kind,
+		version: dropped.version(), detail: outcomeDetail,
+		intentID: dropped.intentID, canonicalHash: dropped.canonicalHash(),
+		at: now,
+	})
+	a.audit.append(auditEntry{
+		Event: "proposal_coalesced", Caller: "relay", Result: "ok",
+		Reason: outcomeDetail + ": " + dropped.title(),
+		Args: map[string]any{
+			"source": "relay", "kind": dropped.kind,
+			"request_id":         dropped.requestID,
+			"primary_request_id": notice.PrimaryRequestID,
+			"resolution":         resolution, "dedupe_key": dedupeKey,
+			"ask_count": notice.AskCount, "dropped": true,
+			"was_signable": wasSignable, "queue_position": queuePosition,
+			"intent_id": dropped.intentID,
+		},
+	})
+	// next queued proposal promotes now (or becomes the blocked
+	// head); the poller posts/polls it on the next cycle.
+	a.promoteQueueLocked(now)
+	a.kickRelay()
+	return true
 }
 
 // --- api exec intent pickup (outbound) ---
@@ -836,6 +1071,18 @@ func intentCompletionForOutcome(o *proposalOutcome, runPresent bool) (string, st
 			detail = "proposal expired unanswered"
 		}
 		return "expired", detail
+	case "coalesced":
+		// duplicate folded into a primary (unsigned relay
+		// notice): the intent completes as coalesced whatever
+		// the primary's resolution was — never as approved
+		// (this proposal issued nothing) and never as denied
+		// (oz did not say no to this ask; the primary carries
+		// the question and its own outcome).
+		detail := o.detail
+		if detail == "" {
+			detail = "duplicate proposal coalesced into a primary request; superseded"
+		}
+		return "coalesced", detail
 	case "revoked", "cancelled":
 		detail := o.detail
 		if detail == "" {
@@ -1056,7 +1303,7 @@ func (r *relayClient) processIntents(note func(error)) {
 			continue // already picked up; retries ran above
 		}
 		switch strings.ToLower(strings.TrimSpace(intent.Status)) {
-		case "approved", "denied", "expired", "refused", "completed", "cancelled", "canceled":
+		case "approved", "denied", "expired", "refused", "completed", "cancelled", "canceled", "coalesced", "superseded":
 			if tracked != nil {
 				r.untrackIntent(intent.IntentID) // deferred record, now moot
 			}

@@ -16,12 +16,15 @@ import (
 // generated keys; nothing touches a real phone, api, or laptop.
 
 type intentFakeRelay struct {
-	mu             sync.Mutex
-	intents        []map[string]any
-	claims         map[string][]map[string]any
-	completions    map[string][]map[string]any
-	proposals      map[string]map[string]any
-	responses      map[string]signedMessage
+	mu          sync.Mutex
+	intents     []map[string]any
+	claims      map[string][]map[string]any
+	completions map[string][]map[string]any
+	proposals   map[string]map[string]any
+	responses   map[string]signedMessage
+	// rawResponses serve unsigned mailbox bodies verbatim
+	// (coalesced notices), checked before signed responses.
+	rawResponses   map[string]json.RawMessage
 	authHeaders    []string
 	intentGets     int
 	claimStatus    int // forced http status for claim; 0 = behave
@@ -30,10 +33,11 @@ type intentFakeRelay struct {
 
 func newIntentFakeRelay() *intentFakeRelay {
 	return &intentFakeRelay{
-		claims:      map[string][]map[string]any{},
-		completions: map[string][]map[string]any{},
-		proposals:   map[string]map[string]any{},
-		responses:   map[string]signedMessage{},
+		claims:       map[string][]map[string]any{},
+		completions:  map[string][]map[string]any{},
+		proposals:    map[string]map[string]any{},
+		responses:    map[string]signedMessage{},
+		rawResponses: map[string]json.RawMessage{},
 	}
 }
 
@@ -82,13 +86,16 @@ func (f *intentFakeRelay) handler() http.Handler {
 			f.proposals[body["request_id"].(string)] = body
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodGet && len(parts) == 3 && parts[0] == "proposals" && parts[2] == "response":
-			if msg, ok := f.responses[parts[1]]; ok {
+			if raw, ok := f.rawResponses[parts[1]]; ok {
+				w.Write(raw)
+			} else if msg, ok := f.responses[parts[1]]; ok {
 				json.NewEncoder(w).Encode(msg)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		case r.Method == http.MethodDelete && len(parts) == 3 && parts[0] == "proposals":
 			delete(f.responses, parts[1])
+			delete(f.rawResponses, parts[1])
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodGet && path == "/revocations":
 			json.NewEncoder(w).Encode(map[string]any{"revocations": []any{}})

@@ -283,7 +283,7 @@ func (p *pendingProposal) version() string {
 
 type proposalOutcome struct {
 	requestID     string
-	status        string // approved | denied | expired | refused | revoked | update_failed
+	status        string // approved | denied | expired | refused | revoked | cancelled | coalesced | update_failed
 	kind          string // grant | update | exec | ssh
 	version       string // update only
 	detail        string // outcome detail: refusal reason, grant id, update apply state

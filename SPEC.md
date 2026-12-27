@@ -1411,6 +1411,20 @@ current rule:
   records queued, admitted-by-override, override signed/expired
   events. audit: queue entry/exit, override issuance
   (admit id, max, expiry, approver), admission, cap return.
+- card identity (spec approval-card-identity, oz 2026-12-26):
+  relay computes a dedupe key over node + kind + normalized
+  scope (volatile id/issued/expires stripped, ttl kept);
+  identical pending proposals/intents coalesce as asked-again
+  with ask_count, one fan-out, consequence line (yes/no/expiry/
+  scope, template-generated) on deck + approve page, ledger
+  carries key + count. a coalesced duplicate's mailbox gets an
+  unsigned {kind:"coalesced"} notice naming the primary and
+  its resolution; the agent drops the duplicate slot, audits
+  proposal_coalesced, completes its intent as coalesced, and
+  issues nothing from the notice — a signed approval binds to
+  the primary's canonical+nonce and never transfers; writes
+  never reuse a resolution, re-ask after resolution is a new
+  card. unidentifiable scope never coalesces.
 
 agent slice built Dec 23, 2026 (v0.6.0-phase36-queue; defect
 fix v0.6.2-phase36-queue Dec 24, 2026 (blocked-head
