@@ -926,8 +926,11 @@ hard caps, enforced at propose time and again on the signed object
 - both hashes are exactly 64 lowercase hex chars. changelog is
   non-empty, at most 500 chars, no U+2028/U+2029 (canonical
   encoding parity, same as grant reasons).
-- one pending request across kinds, 15-minute expiry, 128-bit
-  single-use nonce burned on any answer addressed to the request,
+- up to settings.max_signable signable requests at once across
+  kinds (default 64, range 1..256; oz dec 30, 2026), each with
+  15-minute expiry and a 128-bit single-use nonce burned on any
+  answer addressed to that request (other signable proposals
+  keep their nonces; signing one frees its spot immediately),
   shared proposal rate limits (5/hour, 20s gap) and the shared
   denial cooldown ladder. an update denial cools down grant
   proposals too, and vice versa: oz's no is oz's no.
@@ -1054,7 +1057,8 @@ bounds the blast radius of a coerced or fat-fingered approval to
 - a compromised phone with oz's biometric available to an
   attacker is oz, for approval purposes. that is the accepted
   root of trust, same as the elevated local window.
-- approval fatigue is mitigated (one pending, cooldown, loud
+- approval fatigue is mitigated (bounded signable list
+  (settings.max_signable, default 64), cooldown, loud
   destructive scope, chat ask first), not eliminated. if oz
   starts tapping approve without reading, the gate is social
   theater again; the audit at least makes that visible.
@@ -1094,8 +1098,9 @@ bounds the blast radius of a coerced or fat-fingered approval to
 - `update_propose` — phase 2b.2 signed self-update: propose an exact
   release (version, github release url, zip + exe sha256, changelog,
   optional rollback flag) for oz to approve or deny by passkey
-  signature. always exposed, exposes and issues nothing; one pending
-  request across grant and update, shared cooldown/rate limits,
+  signature. always exposed, exposes and issues nothing; shared
+  signable list across kinds (settings.max_signable, default 64),
+  shared cooldown/rate limits,
   15-minute expiry. ask oz in chat first (section 4).
 - `diagnose` — fixed-argv read-only diagnostics by name from a
   built-in catalog (e.g. `disk_suspects`: the known cache/model/temp
@@ -1343,47 +1348,88 @@ uncap amendment oz 2026-12-30, exact: "i really think we should
 just remove the cap on ssh grants lol.. or keep one but make it
 unrealistically high" — the cap stays as a bound, set where
 legitimate use never reaches it.
+multisignable amendment oz 2026-12-30 22:14 cst, exact: "also
+only one signable slot is a problem" + "after i sign something
+it should free up its spot while it is running" — the single
+signable slot becomes a bounded signable list; a signed grant
+running under its own ttl never occupies a signable spot.
 
 current rule:
 
-- proposals queue fifo in the agent, max 64 queued + 1 signable
+- proposals queue fifo in the agent, max 64 queued + up to
+  settings.max_signable signable at once across all kinds
   (queue max is settings.queue_max_queued, default 64, range
-  1..256). the 1 signable slot stays explicit and unchanged:
-  one proposal at a time across all kinds carries a nonce/
-  challenge, however high the caps go. queued proposals are
-  not signable, carry no nonce/challenge,
-  and expose/issue nothing. when the active proposal resolves
-  (approved, denied, expired, refused) the queue head becomes
-  signable, gets fresh nonce + 15-minute signable ttl, and
-  fan-out (deck + phone) fires then — not at queue time. queue
-  wait does not consume signable ttl; queued entries expire
-  after the configured queued ttl (default 4h); intent expiry
-  extends to the queue wait once claimed blocked/queued —
-  pickup deadline never kills a cap-blocked intent. denial cooldown applies at signing time
-  as before; a queued proposal denied once signable follows the
-  same ladder. queue order is fifo, no agent reordering, no
-  priority flags. cancel removes a queued entry. every queued
-  entry carries blocked_reason + blocked_by {request_id, kind,
-  purpose, expires_at} naming its immediate blocker: the
-  signable proposal for the head, the entry ahead for the rest,
-  or — head with nothing signable — the earliest-expiring live
-  ssh grant at cap (request_id is that grant's id) / the denied
+  1..256; max_signable default 64, range 1..256, configurable
+  in the same centralized settings). each signable proposal
+  carries its own nonce/challenge/expiry; an answer addressed
+  to one burns only that nonce. promotion is strict fifo
+  while signable spots remain and the head is not blocked
+  (denial cooldown, ssh cap reservation, ssh unavailable); a
+  blocked head blocks everything behind it, no agent
+  reordering, no priority flags. queued proposals are not
+  signable, carry no nonce/challenge, and expose/issue
+  nothing. when a signable proposal resolves (approved,
+  denied, expired, refused, coalesced) its spot frees
+  immediately — signing moves it to a live grant running
+  under its own ttl, never occupying the spot — and the
+  queue head promotes into it with fresh nonce + 15-minute
+  signable ttl; fan-out (deck + phone) fires at promotion,
+  not at queue time, and the relay posts/polls every
+  signable proposal plus a blocked queue head each cycle.
+  other signable proposals are untouched by one resolving.
+  queue wait does not consume signable ttl; queued entries
+  expire after the configured queued ttl (default 4h);
+  intent expiry extends to the queue wait once claimed
+  blocked/queued — pickup deadline never kills a cap-blocked
+  intent, and intent pickup claims multiple intents fifo per
+  cycle (bounded; the shared proposal rate limit still paces
+  presentation). denial cooldown applies at signing time as
+  before: fresh proposals refuse at the gate and no queued
+  proposal promotes during cooldown, but signable proposals
+  already presented remain signable — the cooldown gates new
+  asks reaching oz, it does not retroactively withdraw asks
+  oz already holds (burning their nonces would punish
+  unrelated proposals); oz can sign, deny, or revoke-all
+  them explicitly, and a signed approval clears the cooldown
+  as before. a queued proposal denied once signable follows
+  the same ladder. cancel removes a queued entry; a
+  coalesced notice drops any signable or queued duplicate;
+  revoke-all cancels every signable and queued proposal.
+  lowering max_signable below the current signable count
+  demotes nobody; promotion pauses until the count falls
+  below the bound. every queued entry carries
+  blocked_reason + blocked_by {request_id, kind, purpose,
+  expires_at} naming its immediate blocker: the
+  earliest-expiring signable proposal when max_signable is
+  full (signable-active), the entry ahead for the rest, or —
+  head with a signable spot free — the earliest-expiring
+  live ssh grant / signable ssh reservation at cap
+  (request_id is that grant's or proposal's id) / the denied
   proposal behind a running cooldown (expires_at is the
-  cooldown expiry).
+  cooldown expiry). queue state carries signables[]
+  (every signable proposal, promotion order), signable (the
+  first, compat for pre-multisignable readers), and
+  max_signable.
 - ssh concurrency cap is a persistent configured setting,
   default 64 live grants — unrealistically high, effectively
   uncapped (oz dec 30 amendment above; supersedes oz dec 24
   "cap permanently 3" as the default). range 1..256,
   configurable in the infra panel — centralized settings:
   cap, ssh ttl default/max, proposal expiry, queue max
-  (default 64, range 1..256), queued ttl; passkey-session-
-  gated writes, agent applies + audits + persists, no
-  override ceremony for the standing number). cap override
-  remains for raises past the configured cap. an ssh proposal
-  reaching signable while the cap is full stays queued-head
-  blocked (visible as blocked-on-cap, not signable) until a
-  live grant ends or oz overrides. other kinds behind it wait
-  fifo; oz may cancel the blocked entry to unblock.
+  (default 64, range 1..256), max_signable (default 64,
+  range 1..256), queued ttl; passkey-session-gated writes,
+  agent applies + audits + persists, no override ceremony
+  for the standing numbers). the cap counts live grants
+  plus signable ssh proposals: each signable ssh proposal
+  reserves a cap slot, so promoting several ssh proposals
+  at once can never over-admit past the cap when oz signs
+  them all. cap override remains for raises past the
+  configured cap. an ssh proposal reaching the head while
+  live+signable-ssh is at the cap stays queued-head blocked
+  (visible as blocked-on-cap, not signable) until a live
+  grant ends, a signable ssh proposal resolves unapproved,
+  or oz overrides. other kinds behind it wait fifo; oz may
+  cancel the blocked entry to unblock.
 - cap override is oz-initiated only, from the approve page
   queue view showing live grants (purpose, fingerprint, expiry)
   and queued proposals. oz selects one specific queued ssh
@@ -1400,7 +1446,12 @@ current rule:
   admission is not approval: the proposal still needs its own
   passkey signature over its exact scope, full-shell banner
   unchanged, and signing it moves it signable -> live grant,
-  freeing the signable slot immediately. no agent/api-initiated
+  freeing its signable spot immediately. other signable
+  proposals do not block admission — the override admits
+  the specific blocked head beside them; max_signable still
+  bounds the signable list (the override raises only the
+  ssh cap, and its max_live_ssh must exceed live +
+  signable-reserved ssh). no agent/api-initiated
   override, no silent flag, no standing raise past the signed
   expiry: expiry returns cap to the configured settings
   default automatically, existing grants run to their own
@@ -1414,8 +1465,9 @@ current rule:
   is left running and the audit says so plainly — blunt
   kill-all is reserved for signed/local revoke-all, which
   names that scope. expiry likewise scoped.
-- visibility: approve page queue view (live grants, signable,
-  queued with position + blocked reason, override process);
+- visibility: approve page queue view (live grants, every
+  signable proposal, queued with position + blocked reason,
+  override process);
   deck fan-out carries queued/blocked state; history ledger
   records queued, admitted-by-override, override signed/expired
   events. audit: queue entry/exit, override issuance
@@ -1474,11 +1526,28 @@ intent pickup claims into the queue (claim gains status/
 queue_position/blocked_reason). uncap slice Dec 30, 2026
 (v0.6.5-phase38-uncap): settings defaults max_live_ssh 3 -> 64
 and queue_max_queued 8 -> 64, both validated 1..256, cap
-override max_live_ssh ceiling 4 -> 256 (2..256); the 1 signable
-slot is unchanged. proof: go gate tests
-(queue_test.go) + full suite; approve-page queue view and
-relay queue/override routes are sibling slices, Lenovo install
-+ live two-grant drill owed.
+override max_live_ssh ceiling 4 -> 256 (2..256).
+multisignable slice Dec 30, 2026 (v0.6.6-phase39-multisignable):
+settings.max_signable default 64 validated 1..256; signable
+list across kinds, each proposal its own nonce/challenge/
+expiry, strict fifo promotion while spots remain and the
+head is unblocked, signing frees the spot immediately with
+other signable proposals untouched; ssh cap counts live +
+signable-ssh reservations; denial cooldown blocks new
+promotions, existing signable proposals remain; cap
+override admits the specific blocked head beside other
+signable proposals (max_signable still bounds); coalesced
+notice drops any signable/queued duplicate, revoke-all
+cancels all signable + queued; queue state gains signables[]
++ max_signable (signable = first, compat); relay loop
+posts/polls every signable proposal + the blocked head and
+intent pickup claims multiple fifo per cycle (bounded,
+rate limit still paces). proof: go gate tests
+(queue_test.go, relay_intents_test.go) + full suite;
+approve-page multi-card queue view and relay queue/override
+routes are sibling slices, Lenovo install + live
+multi-signable drill owed (not installed with live grants
+outstanding).
 
 audit: proposal, issuance (grant id, fingerprint, ttl, cwd,
 purpose), key authorized/removed, revoke, expiry, session
@@ -2065,7 +2134,7 @@ calls; none remain open:
 - **signed self-update is remote code execution by design.** the
   bounds are the caps: one pinned github release asset, hashes oz
   signed, monotonic version unless he explicitly approves a
-  rollback, one pending request, cooldown after a no, helper
+  rollback, bounded signable list, cooldown after a no, helper
   rollback on failed health, full audit. a compromised github
   account still cannot install anything without oz's passkey over
   the exact hashes; tacitus cannot install anything at all without

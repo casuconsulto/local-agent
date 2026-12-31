@@ -206,7 +206,7 @@ func TestRelayIntentClaimApproveCompleteNoAutoRun(t *testing.T) {
 	if _, ok := claim["queue_expires_at"]; ok {
 		t.Fatalf("signable claim queue_expires_at present: %v", claim)
 	}
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	if pending == nil || pending.requestID != requestID || pending.intentID != "intent-approve" {
 		t.Fatalf("pending after claim: %+v", pending)
 	}
@@ -294,7 +294,7 @@ func TestRelayIntentFIFOInvalidPendingDenialCooldown(t *testing.T) {
 		t.Fatal("invalid intent was claimed")
 	}
 	if len(fake.claimAttempts("intent-third")) != 0 {
-		t.Fatal("third intent claimed while second pending (FIFO / one-pending broken)")
+		t.Fatal("third intent claimed while second pending (fifo / rate-limit deferral broken; rig pins max_signable=1)")
 	}
 
 	// another cycle while second is pending leaves third queued and
@@ -310,7 +310,7 @@ func TestRelayIntentFIFOInvalidPendingDenialCooldown(t *testing.T) {
 
 	// signed denial completes second; the denial cooldown then
 	// defers third (left queued, not refused).
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	fake.mu.Lock()
 	fake.responses[pending.requestID] = denialMessage(t, rig, auth, "not tonight")
 	fake.mu.Unlock()
@@ -337,8 +337,8 @@ func TestRelayIntentFIFOInvalidPendingDenialCooldown(t *testing.T) {
 	driveIntentCycles(t, rig, "third claimed after cooldown", func() bool {
 		return len(fake.claimAttempts("intent-third")) >= 1
 	})
-	if rig.agent.approve.pending == nil || rig.agent.approve.pending.intentID != "intent-third" {
-		t.Fatalf("pending after cooldown: %+v", rig.agent.approve.pending)
+	if rig.agent.approve.firstSignable() == nil || rig.agent.approve.firstSignable().intentID != "intent-third" {
+		t.Fatalf("pending after cooldown: %+v", rig.agent.approve.firstSignable())
 	}
 }
 
@@ -370,7 +370,7 @@ func TestRelayIntentQueuedAndProposalExpiry(t *testing.T) {
 	if got := fake.completionAttempts("intent-live")[0]; got["status"] != "expired" {
 		t.Fatalf("proposal expiry completion: %v", got)
 	}
-	if rig.agent.approve.pending != nil {
+	if rig.agent.approve.firstSignable() != nil {
 		t.Fatal("pending proposal survived expiry")
 	}
 	// no duplicate completion on later cycles: tracker is gone and
@@ -391,7 +391,7 @@ func TestRelayIntentRefusalCompletion(t *testing.T) {
 	driveIntentCycles(t, rig, "intent claimed", func() bool {
 		return len(fake.claimAttempts("intent-forged")) >= 1
 	})
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	fake.mu.Lock()
 	fake.responses[pending.requestID] = denialMessage(t, rig, stranger, "fake no")
 	fake.mu.Unlock()
@@ -414,9 +414,9 @@ func TestRelayIntentClaimAndCompleteRetry(t *testing.T) {
 	fake.claimStatus = 500
 	fake.addIntent(intentPayload("intent-retry", probeRequest(rig, script), now, now.Add(10*time.Minute)))
 	driveIntentCycles(t, rig, "claim attempted against 500", func() bool {
-		return len(fake.claimAttempts("intent-retry")) >= 1 && rig.agent.approve.pending != nil
+		return len(fake.claimAttempts("intent-retry")) >= 1 && rig.agent.approve.firstSignable() != nil
 	})
-	requestID := rig.agent.approve.pending.requestID
+	requestID := rig.agent.approve.firstSignable().requestID
 	if tr := rig.agent.relay.trackedIntent("intent-retry"); tr == nil || !tr.claimPending {
 		t.Fatalf("tracker after failed claim: %+v", tr)
 	}
@@ -551,5 +551,71 @@ func TestParseRelayIntentsShapes(t *testing.T) {
 	if _, _, err = parseIntentRequest(json.RawMessage(
 		`{"entries":[],"cwd":"/tmp","reason":"x","surprise":true}`)); err == nil {
 		t.Fatal("unknown request field accepted")
+	}
+}
+
+// multisignable intent pickup (oz Dec 30, 2026): multiple
+// intents claim into the signable list (the proposal rate
+// limit still paces presentation, so cycles reset it here),
+// every signable proposal is posted to the relay, and
+// signing one leaves the others signable.
+func TestRelayIntentClaimMultipleSignable(t *testing.T) {
+	fake := newIntentFakeRelay()
+	rig, script, auth := newIntentRig(t, fake)
+	rig.agent.cfg.Settings.MaxSignable = 4
+	now := time.Now()
+	ids := []string{"intent-multi-1", "intent-multi-2", "intent-multi-3"}
+	for i, id := range ids {
+		req := probeRequest(rig, script)
+		req.Reason = id
+		fake.addIntent(intentPayload(id, req, now.Add(time.Duration(i)*time.Second), now.Add(15*time.Minute)))
+	}
+	for range ids {
+		resetProposalRate(rig)
+		rig.agent.relay.cycle()
+	}
+	requestIDs := map[string]string{}
+	for _, id := range ids {
+		claims := fake.claimAttempts(id)
+		if len(claims) != 1 {
+			t.Fatalf("%s claim attempts = %d, want 1", id, len(claims))
+		}
+		if claims[0]["status"] != "pending" {
+			t.Fatalf("%s claim status: %v", id, claims[0])
+		}
+		requestIDs[id], _ = claims[0]["request_id"].(string)
+		if rig.agent.approve.signableByID(requestIDs[id]) == nil {
+			t.Fatalf("%s not signable after claim", id)
+		}
+	}
+	if got := len(rig.agent.approve.signables); got != 3 {
+		t.Fatalf("signables = %d, want 3", got)
+	}
+	fake.mu.Lock()
+	for _, id := range ids {
+		if fake.proposals[requestIDs[id]] == nil {
+			t.Fatalf("%s proposal not posted to relay", id)
+		}
+	}
+	fake.mu.Unlock()
+
+	// sign the middle one through its mailbox; the other two
+	// remain signable and only the middle intent completes.
+	middle := rig.agent.approve.signableByID(requestIDs["intent-multi-2"])
+	signed := cloneExecGrant(middle.exec)
+	fake.mu.Lock()
+	fake.responses[middle.requestID] = execMessage(t, rig, auth, signed)
+	fake.mu.Unlock()
+	rig.agent.relay.cycle()
+	if got := fake.completionAttempts("intent-multi-2"); len(got) != 1 || got[0]["status"] != "approved" {
+		t.Fatalf("middle completion: %v", got)
+	}
+	for _, id := range []string{"intent-multi-1", "intent-multi-3"} {
+		if rig.agent.approve.signableByID(requestIDs[id]) == nil {
+			t.Fatalf("%s disturbed by signing the middle intent", id)
+		}
+		if len(fake.completionAttempts(id)) != 0 {
+			t.Fatalf("%s completed without an answer", id)
+		}
 	}
 }

@@ -32,8 +32,8 @@ import (
 // explicit, narrow, mortal, and audited; it does not confine the
 // program. job execution lives in exec_jobs.go; this file is the
 // grant shape, canonical encoding, hard caps, proposal, and signed
-// approval path, mirroring update.go's kind discipline: one pending
-// slot across grant/update/exec, same nonce burn, same denial
+// approval path, mirroring update.go's kind discipline: shared signable
+// list across grant/update/exec/ssh, same nonce burn, same denial
 // cooldown and rate limits, kind confusion refuses both ways, and
 // denial is the only answer kind that fits every proposal kind.
 //
@@ -701,7 +701,7 @@ func (a *agent) issueExecGrant(g *execGrant, caller string, extra map[string]any
 }
 
 // proposalAttemptError classifies a failed proposal attempt for
-// intent pickup: transient failures (pending slot occupied, denial
+// intent pickup: transient failures (queue full, denial
 // cooldown, rate limit, approvers store unreadable, audit
 // unwritable) leave the api intent queued for a later poll;
 // permanent failures (hard caps / validation) complete it refused.
@@ -716,7 +716,7 @@ func (e *proposalAttemptError) Unwrap() error { return e.err }
 
 // proposeExec is the inbound exec_propose tool (legacy/internal
 // route; the primary route is api intents picked up outbound,
-// relay.go): validate caps, store as the single pending request,
+// relay.go): validate caps, store as a signable-or-queued request,
 // audit, announce via relay. exposes and issues nothing; only oz's
 // signature over this exact allowlist can turn it into a live exec
 // grant. ask oz in chat first.

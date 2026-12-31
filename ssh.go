@@ -982,7 +982,7 @@ func (a *agent) startSSHSweeper() func() {
 // --- proposal path (mirror of exec.go) ---
 
 // proposeSSH is the inbound ssh_propose tool: validate caps,
-// store as the single pending request, audit, announce via relay.
+// store as a signable-or-queued request, audit, announce via relay.
 // exposes and issues nothing; only oz's signature over this exact
 // scope can authorize the key. ask oz in chat first.
 func (a *agent) proposeSSH(req sshRequest) (map[string]any, error) {
@@ -1049,9 +1049,7 @@ func (a *agent) proposeSSHOrigin(req sshRequest, intentID string) (map[string]an
 		}
 	}
 	others := append([]*pendingProposal{}, s.queue...)
-	if s.pending != nil {
-		others = append(others, s.pending)
-	}
+	others = append(others, s.signables...)
 	for _, other := range others {
 		if other.kind == "ssh" && other.ssh.fingerprint() == g.fingerprint() {
 			return refuse(fmt.Errorf("ssh key %s is already proposed in %s; generate a fresh keypair per grant", g.fingerprint(), other.requestID), false)

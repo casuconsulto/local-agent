@@ -131,16 +131,22 @@ extends, or widens a grant.
 ## phone approval
 
 the ai asks the owner in chat first; then a proposal enters a fifo
-queue in the agent (max 64 queued + 1 signable across grant, update,
-exec, and ssh). only the signable proposal carries a nonce and a
-15-minute expiry; queued proposals expose and issue nothing, expire
-after 4 hours waiting, and promote in order as the signable one
-resolves, with a fresh nonce and clock. an ssh proposal reaching
-the head while the ssh cap is full waits there blocked-on-cap until
-a grant ends or the owner signs a cap override. proposals are
-rate limited, with a denial cooldown ladder after signed denials.
-the signable (or blocked-head) proposal is posted to a
-relay mailbox the agent polls outbound-only. the owner approves,
+queue in the agent (max 64 queued + up to 64 signable at once
+across grant, update, exec, and ssh; `settings.max_signable`,
+default 64, range 1..256). each signable proposal carries its own
+nonce/challenge and 15-minute expiry; signing one frees its spot
+immediately while the signed grant runs, and the queue head
+promotes into it. queued proposals expose and issue nothing,
+expire after 4 hours waiting, and promote in fifo order with a
+fresh nonce and clock. an ssh proposal reaching the head while
+the ssh cap is full (live grants + signable ssh reservations)
+waits there blocked-on-cap until a grant ends, a reservation
+resolves, or the owner signs a cap override admitting that
+specific proposal beside any other signable ones. proposals are
+rate limited, with a denial cooldown ladder after signed denials
+(cooldown blocks new promotions; already-signable proposals stay
+signable). every signable proposal, plus a blocked queue head, is
+posted to a relay mailbox the agent polls outbound-only. the owner approves,
 narrows, or denies at an approval page with a passkey; the agent
 verifies the webauthn signature itself against pinned public keys
 (`approvers.json`), re-validates the signed scope against the hard

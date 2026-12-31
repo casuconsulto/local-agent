@@ -85,13 +85,18 @@ type config struct {
 // the passkey-session-gated relay settings endpoint or local
 // config edit; agent applies + audits + persists them.
 type agentSettings struct {
-	MaxLiveSSH            int    `json:"max_live_ssh,omitempty"`
-	SSHTTLDefaultSeconds  int64  `json:"ssh_ttl_default_seconds,omitempty"`
-	SSHTTLMaxSeconds      int64  `json:"ssh_ttl_max_seconds,omitempty"`
-	ProposalExpirySeconds int64  `json:"proposal_expiry_seconds,omitempty"`
-	QueueMaxQueued        int    `json:"queue_max_queued,omitempty"`
-	QueuedTTLSeconds      int64  `json:"queued_ttl_seconds,omitempty"`
-	UpdatedAt             string `json:"updated_at,omitempty"`
+	MaxLiveSSH            int   `json:"max_live_ssh,omitempty"`
+	SSHTTLDefaultSeconds  int64 `json:"ssh_ttl_default_seconds,omitempty"`
+	SSHTTLMaxSeconds      int64 `json:"ssh_ttl_max_seconds,omitempty"`
+	ProposalExpirySeconds int64 `json:"proposal_expiry_seconds,omitempty"`
+	QueueMaxQueued        int   `json:"queue_max_queued,omitempty"`
+	// MaxSignable bounds proposals carrying a nonce/challenge
+	// at once across all kinds (oz Dec 30, 2026: "also only
+	// one signable slot is a problem"). signing one frees its
+	// spot immediately while the signed grant runs.
+	MaxSignable      int    `json:"max_signable,omitempty"`
+	QueuedTTLSeconds int64  `json:"queued_ttl_seconds,omitempty"`
+	UpdatedAt        string `json:"updated_at,omitempty"`
 }
 
 func (s *agentSettings) applyDefaults() {
@@ -110,6 +115,9 @@ func (s *agentSettings) applyDefaults() {
 	if s.QueueMaxQueued == 0 {
 		s.QueueMaxQueued = 64
 	}
+	if s.MaxSignable == 0 {
+		s.MaxSignable = 64 // oz dec 30: one signable slot is a problem
+	}
 	if s.QueuedTTLSeconds == 0 {
 		s.QueuedTTLSeconds = 14400
 	}
@@ -126,6 +134,9 @@ func (s agentSettings) validate() error {
 	}
 	if s.QueueMaxQueued < 1 || s.QueueMaxQueued > 256 {
 		return errors.New("settings.queue_max_queued out of range (1..256)")
+	}
+	if s.MaxSignable < 1 || s.MaxSignable > 256 {
+		return errors.New("settings.max_signable out of range (1..256)")
 	}
 	if s.QueuedTTLSeconds < 300 || s.QueuedTTLSeconds > 86400 {
 		return errors.New("settings.queued_ttl_seconds out of range")

@@ -20,8 +20,8 @@ import (
 // both hashes, re-validates the hard caps, and only then downloads,
 // verifies, stages, and swaps (update_apply.go).
 //
-// an update proposal shares the single pending slot with grant
-// proposals: one pending request across kinds, same 15-minute expiry,
+// an update proposal shares the signable list with grant
+// proposals: up to settings.max_signable signable across kinds, same 15-minute expiry,
 // same nonce burn, same denial cooldown ladder and rate limits. a
 // signed update can never issue a grant and a signed grant approval
 // can never start an update; denial is the only answer kind that
@@ -290,7 +290,7 @@ func validateUpdateRequest(req updateRequest, currentVersion string) error {
 }
 
 // proposeUpdate is the update_propose tool: validate caps, store as
-// the single pending request, audit, announce via relay. it exposes
+// the signable-or-queued request, audit, announce via relay. it exposes
 // nothing and downloads nothing; only oz's signature over this exact
 // release can start an apply.
 func (a *agent) proposeUpdate(req updateRequest) (map[string]any, error) {

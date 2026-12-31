@@ -8,28 +8,46 @@ import (
 )
 
 // proposal queue + ssh cap override (spec section 5, oz ruling
-// Dec 23, 2026): proposals queue fifo in the agent, max 64 queued
-// (settings.queue_max_queued default, oz Dec 30, 2026) + 1 signable
-// across all kinds. the 1 signable slot stays: one proposal at a
-// time carries a nonce/challenge, however high the caps go.
-// queued proposals are not signable: no nonce, no challenge, expose/issue nothing. when
-// the signable proposal resolves, the queue head is promoted —
-// fresh nonce, fresh 15-minute signable ttl, grant clock rebuilt
-// at promotion so queue wait consumes neither — and fan-out
-// (relay post / push doorbell) fires then, not at queue time.
-// queued entries expire after 4h waiting. cancel removes a
-// queued entry (caller tool, or oz's signed cancel from the
-// page; narrowing never needs the proposal's own ceremony).
+// Dec 23, 2026; multiple signable oz Dec 30, 2026 22:14:
+// "also only one signable slot is a problem" + "after i sign
+// something it should free up its spot while it is running"):
+// proposals queue fifo in the agent, max 64 queued
+// (settings.queue_max_queued default) + up to
+// settings.max_signable signable at once across all kinds
+// (default 64, range 1..256), each signable proposal with its
+// own nonce/challenge/expiry. promotion is strict fifo while
+// signable spots remain and the head is not blocked
+// (denial cooldown / ssh cap reservation / ssh unavailable);
+// a blocked head blocks everything behind it. resolving one
+// signable proposal (signed, denied, expired, coalesced,
+// cancelled by revoke-all) frees only its spot — promotion
+// into it is immediate, other signable proposals keep their
+// nonces, and a signed grant running under its own ttl never
+// occupies a signable spot. queued proposals are not
+// signable: no nonce, no challenge, expose/issue nothing.
+// promotion mints a fresh nonce + fresh 15-minute signable
+// ttl and rebuilds the grant clock so queue wait consumes
+// neither, and fan-out (relay post / push doorbell) fires
+// then, not at queue time. queued entries expire after 4h
+// waiting. cancel removes a queued entry (caller tool, or
+// oz's signed cancel from the page; narrowing never needs
+// the proposal's own ceremony); signable proposals resolve
+// by oz's answer, expiry, coalescing, or revoke-all.
 //
 // ssh concurrency cap is the persistent settings.max_live_ssh,
 // default 64 live grants (oz Dec 30, 2026: "i really think we
 // should just remove the cap on ssh grants lol.. or keep one but
 // make it unrealistically high") — a bound that exists so runaway
 // issuance still trips something, set where legitimate use never
-// reaches it. an ssh proposal reaching the head while the cap is full stays queued-head
-// blocked-on-cap (visible, not signable) until a live grant ends
-// or oz overrides. other kinds behind it wait fifo; oz may
-// cancel the blocked entry to unblock.
+// reaches it. the cap counts live grants PLUS signable ssh
+// proposals: each signable ssh proposal reserves a cap slot,
+// so promoting several ssh proposals at once can never
+// over-admit past the cap when oz signs them all. an ssh
+// proposal reaching the head while live+signable-ssh is at
+// the cap stays queued-head blocked-on-cap (visible, not
+// signable) until a live grant ends, a signable ssh proposal
+// resolves unapproved, or oz overrides. other kinds behind
+// it wait fifo; oz may cancel the blocked entry to unblock.
 //
 // cap override is oz-initiated only, from the approve page queue
 // view: oz selects the blocked head ssh proposal and passkey-
@@ -48,17 +66,27 @@ import (
 // supersede a live one to raise the cap further). admission
 // is not approval: the proposal still needs its own passkey
 // signature over its exact scope, and signing it moves it
-// signable -> live grant, freeing the signable slot for the
-// next queued proposal immediately. no agent/api-initiated
+// signable -> live grant, freeing its signable spot for the
+// next queued proposal immediately. other signable proposals
+// do not block admission: the override admits the specific
+// blocked head beside them (bounded by max_signable, which
+// the override does not raise). no agent/api-initiated
 // override, no standing raise past the signed expiry: expiry
 // returns the cap to the configured settings default
 // automatically and never kills a live grant; an
 // admitted-but-unapproved proposal whose override lapses demotes back to blocked head (nonce invalidated).
 //
 // denial cooldown applies at signing time: a fresh proposal
-// during cooldown still refuses at the gate (as before), and a
-// queued head does not promote into signable until the cooldown
-// ends (blocked_reason "denial-cooldown").
+// during cooldown still refuses at the gate (as before), and
+// no queued proposal promotes into signable until the
+// cooldown ends (blocked_reason "denial-cooldown"). signable
+// proposals already presented when the denial lands REMAIN
+// signable: the cooldown gates new asks reaching oz, it does
+// not retroactively withdraw asks oz already holds (burning
+// their nonces would punish unrelated proposals and break
+// the free-its-spot rule); oz can still sign, deny, or
+// revoke-all them explicitly, and a signed approval clears
+// the cooldown as before.
 
 const (
 	queueMaxQueued     = 64 // settings default; live bound is settings.queue_max_queued
@@ -211,22 +239,26 @@ func (p *pendingProposal) fingerprintOrNil() any {
 // payloads (approve-page contract, live Dec 23, 2026; the relay
 // also serves it at GET /page/queue/<node_id>):
 //
-//	{max_live_ssh, live_ssh_grants:[{id, purpose, fingerprint,
-//	 expires_at, user}], signable:{request_id, kind, purpose,
-//	 expires_at}|null, queued:[{request_id, kind, purpose,
-//	 position, blocked_reason, blocked_by:{request_id, kind,
-//	 purpose, expires_at}, expires_at, fingerprint}],
-//	 cap_override|null}
+//	{max_live_ssh, max_signable, live_ssh_grants:[{id,
+//	 purpose, fingerprint, expires_at, user}],
+//	 signables:[{request_id, kind, purpose, expires_at}],
+//	 signable:{request_id, kind, purpose, expires_at}|null,
+//	 queued:[{request_id, kind, purpose, position,
+//	 blocked_reason, blocked_by:{request_id, kind, purpose,
+//	 expires_at}, expires_at, fingerprint}], cap_override|null}
 //
-// queued expires_at is the 4h queue-wait expiry; fingerprint
-// is null for non-ssh. every queued entry carries a
-// blocked_reason and a blocked_by naming its immediate
-// blocker (oz Dec 24, 2026): the signable proposal for the
-// head, the entry ahead for the rest, or — head with no
-// signable active — the earliest-expiring live ssh grant at
-// cap / the denied proposal behind a running cooldown.
-// cap_override, when live, is the signed override object.
-// caller holds approve.mu.
+// signables lists every signable proposal in promotion order
+// (oz Dec 30, 2026); signable is the first of them, kept for
+// pre-multisignable page/relay readers. queued expires_at is
+// the 4h queue-wait expiry; fingerprint is null for non-ssh.
+// every queued entry carries a blocked_reason and a
+// blocked_by naming its immediate blocker (oz Dec 24, 2026):
+// the earliest-expiring signable proposal when max_signable
+// is full, the entry ahead for the rest, or — head with a
+// signable spot free — the earliest-expiring live ssh grant /
+// signable ssh reservation at cap, or the denied proposal
+// behind a running cooldown. cap_override, when live, is the
+// signed override object. caller holds approve.mu.
 func (a *agent) queueStateLocked(now time.Time) map[string]any {
 	s := a.approve
 	live := []map[string]any{}
@@ -239,14 +271,18 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 			"user":        g.User,
 		})
 	}
+	signables := []map[string]any{}
+	for _, p := range s.signables {
+		signables = append(signables, map[string]any{
+			"request_id": p.requestID,
+			"kind":       p.kind,
+			"purpose":    p.purpose(),
+			"expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+		})
+	}
 	var signable any
-	if s.pending != nil {
-		signable = map[string]any{
-			"request_id": s.pending.requestID,
-			"kind":       s.pending.kind,
-			"purpose":    s.pending.purpose(),
-			"expires_at": s.pending.expiresAt.UTC().Format(time.RFC3339),
-		}
+	if len(signables) > 0 {
+		signable = signables[0]
 	}
 	queued := []map[string]any{}
 	for i, p := range s.queue {
@@ -260,7 +296,10 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 			byView = by.view()
 		}
 		state := "queued"
-		if i == 0 && s.pending == nil && reason == blockedOnCap {
+		if i == 0 && reason == blockedOnCap {
+			// blocked head even beside other signable
+			// proposals: the cap reservation, not the
+			// signable list, is what holds it.
 			state = blockedOnCap
 		}
 		queued = append(queued, map[string]any{
@@ -292,16 +331,21 @@ func (a *agent) queueStateLocked(now time.Time) map[string]any {
 	return map[string]any{
 		"approver_credential_ids": s.approverCredentialIDsLocked(),
 		"max_live_ssh":            a.effectiveSSHCapLocked(now),
+		"max_signable":            a.maxSignable(),
 		"live_ssh_grants":         live,
+		"signables":               signables,
 		"signable":                signable,
 		"queued":                  queued,
 		"cap_override":            override,
 	}
 }
 
-// headBlockedReasonLocked names why the queue head cannot become
-// signable right now, or "" if it can. caller holds approve.mu
-// and has already established no signable proposal is active.
+// headBlockedReasonLocked names why a proposal cannot become
+// signable right now for a reason other than a full signable
+// list, or "" if it can. the ssh cap counts live grants plus
+// signable ssh reservations, so concurrent signable ssh
+// proposals can never over-admit past the cap. caller holds
+// approve.mu.
 func (a *agent) headBlockedReasonLocked(p *pendingProposal, now time.Time) string {
 	s := a.approve
 	if now.Before(s.cooldownUntil) {
@@ -311,7 +355,7 @@ func (a *agent) headBlockedReasonLocked(p *pendingProposal, now time.Time) strin
 		if ok, _ := a.sshAvailability(); !ok {
 			return blockedSSHUnavail
 		}
-		if len(a.liveSSHGrants()) >= a.effectiveSSHCapLocked(now) {
+		if len(a.liveSSHGrants())+s.signableSSHCount() >= a.effectiveSSHCapLocked(now) {
 			return blockedOnCap
 		}
 	}
@@ -320,20 +364,26 @@ func (a *agent) headBlockedReasonLocked(p *pendingProposal, now time.Time) strin
 
 // blockedForLocked names why queue[i] cannot become signable
 // right now and what it is waiting on. the head waits on the
-// signable proposal, or (none signable) on the cap / cooldown
-// / ssh availability; every later entry waits on the entry
-// ahead of it, so the chain names each immediate blocker.
-// ("", nil) only for a head nothing blocks, which
-// promoteQueueLocked promotes before any view is built.
-// caller holds approve.mu.
+// earliest-expiring signable proposal when max_signable is
+// full, or (a spot free) on the cap / cooldown / ssh
+// availability; every later entry waits on the entry ahead
+// of it, so the chain names each immediate blocker. ("", nil)
+// only for a head nothing blocks, which promoteQueueLocked
+// promotes before any view is built. caller holds approve.mu.
 func (a *agent) blockedForLocked(i int, now time.Time) (string, *blockedBy) {
 	s := a.approve
 	if i > 0 {
 		ahead := s.queue[i-1]
 		return blockedQueuedAhead, proposalBlocker(ahead, ahead.queueExpiresAt)
 	}
-	if s.pending != nil {
-		return blockedSignable, proposalBlocker(s.pending, s.pending.expiresAt)
+	if len(s.signables) >= a.maxSignable() {
+		earliest := s.signables[0]
+		for _, p := range s.signables[1:] {
+			if p.expiresAt.Before(earliest.expiresAt) {
+				earliest = p
+			}
+		}
+		return blockedSignable, proposalBlocker(earliest, earliest.expiresAt)
 	}
 	head := s.queue[0]
 	switch a.headBlockedReasonLocked(head, now) {
@@ -349,19 +399,32 @@ func (a *agent) blockedForLocked(i int, now time.Time) (string, *blockedBy) {
 			kind: blockedOnCooldown, purpose: "denial cooldown", expiresAt: &expires,
 		}
 	case blockedOnCap:
-		var earliest *sshGrant
+		// the cap counts live grants + signable ssh
+		// reservations; name whichever of those may clear
+		// first (earliest expiry). a signable ssh blocker's
+		// request_id is its proposal id, a live grant's is
+		// the grant id.
+		var earliest *blockedBy
 		for _, g := range a.liveSSHGrants() {
-			if earliest == nil || g.ExpiresAt.Before(earliest.ExpiresAt) {
-				earliest = g
+			id, expires := g.ID, g.ExpiresAt
+			if earliest == nil || expires.Before(*earliest.expiresAt) {
+				earliest = &blockedBy{
+					requestID: &id, kind: "ssh", purpose: g.Reason, expiresAt: &expires,
+				}
+			}
+		}
+		for _, p := range s.signables {
+			if p.kind != "ssh" {
+				continue
+			}
+			if earliest == nil || p.expiresAt.Before(*earliest.expiresAt) {
+				earliest = proposalBlocker(p, p.expiresAt)
 			}
 		}
 		if earliest == nil {
 			return blockedOnCap, &blockedBy{kind: "ssh", purpose: "live ssh grants at cap"}
 		}
-		id, expires := earliest.ID, earliest.ExpiresAt
-		return blockedOnCap, &blockedBy{
-			requestID: &id, kind: "ssh", purpose: earliest.Reason, expiresAt: &expires,
-		}
+		return blockedOnCap, earliest
 	case blockedSSHUnavail:
 		_, why := a.sshAvailability()
 		if why == "" {
@@ -373,33 +436,33 @@ func (a *agent) blockedForLocked(i int, now time.Time) (string, *blockedBy) {
 }
 
 // enqueueLocked stores a validated proposal: signable
-// immediately if the slot is free, the queue is empty, and
-// nothing blocks it; otherwise fifo-queued (no nonce). returns
-// the caller-facing view. audit of proposal_created is the
+// immediately if a signable spot is free, the queue is empty
+// (fifo: nobody jumps a queued head, blocked or not), and
+// nothing blocks it; otherwise fifo-queued (no nonce), then
+// promotion runs so earlier queued entries — and this one,
+// if spots remain — promote in order. returns the
+// caller-facing view. audit of proposal_created is the
 // caller's (kind-specific args); this audits queue entry /
 // promotion. caller holds approve.mu.
 func (a *agent) enqueueLocked(p *pendingProposal, now time.Time) (map[string]any, error) {
 	s := a.approve
 	p.queuedAt = now
 	p.queueExpiresAt = now.Add(time.Duration(a.cfg.Settings.QueuedTTLSeconds) * time.Second)
-	if s.pending == nil && len(s.queue) == 0 && a.headBlockedReasonLocked(p, now) == "" {
+	if len(s.signables) < a.maxSignable() && len(s.queue) == 0 && a.headBlockedReasonLocked(p, now) == "" {
 		if err := a.promoteLocked(p, now); err != nil {
 			return nil, err
 		}
-		s.pending = p
+		s.signables = append(s.signables, p)
 		a.kickRelay()
 		return a.proposalViewLocked(p), nil
 	}
 	if len(s.queue) >= a.cfg.Settings.QueueMaxQueued {
 		return nil, fmt.Errorf("proposal queue full: %d queued + %d signable; cancel a queued proposal or wait for one to resolve",
-			len(s.queue), boolToInt(s.pending != nil))
+			len(s.queue), len(s.signables))
 	}
 	s.queue = append(s.queue, p)
 	position := len(s.queue)
-	reason := ""
-	if position == 1 && s.pending == nil {
-		reason = a.headBlockedReasonLocked(p, now)
-	}
+	reason, _ := a.blockedForLocked(position-1, now)
 	a.audit.append(auditEntry{
 		Event: "proposal_queued", Caller: "local-agent", Result: "ok",
 		Reason: fmt.Sprintf("proposal queued at position %d: %s", position, p.title()),
@@ -409,15 +472,12 @@ func (a *agent) enqueueLocked(p *pendingProposal, now time.Time) (map[string]any
 			"queued_expires_at": p.queueExpiresAt.UTC().Format(time.RFC3339),
 		},
 	})
+	a.promoteQueueLocked(now)
 	a.kickRelay()
-	return a.queuedViewLocked(p, now), nil
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
+	if s.signableByID(p.requestID) == p {
+		return a.proposalViewLocked(p), nil
 	}
-	return 0
+	return a.queuedViewLocked(p, now), nil
 }
 
 // queuedViewLocked is what a propose call returns when the
@@ -442,7 +502,11 @@ func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]a
 		reason, by = a.blockedForLocked(position-1, now)
 	}
 	status := "queued"
-	if position == 1 && s.pending == nil && reason != "" {
+	if position == 1 && reason != "" && reason != blockedSignable {
+		// head held by cap reservation / cooldown / ssh
+		// availability, even beside other signable
+		// proposals: blocked, not merely queued. a full
+		// signable list alone is queued (signable-active).
 		status = "blocked"
 	}
 	var byView any
@@ -486,7 +550,7 @@ func (a *agent) queuedViewLocked(p *pendingProposal, now time.Time) map[string]a
 // revalidation runs here too: caps bind at signing time, and a
 // scope that went invalid while queued (path removed, version
 // superseded) refuses at promotion instead of reaching oz.
-// caller holds approve.mu; p is not yet in s.pending.
+// caller holds approve.mu; p is not yet in s.signables.
 func (a *agent) promoteLocked(p *pendingProposal, now time.Time) error {
 	if err := a.rebuildProposalLocked(p, now); err != nil {
 		return err
@@ -618,9 +682,10 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 			"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,
 		},
 	})
-	if s.pending != nil && s.pending.requestID == ov.override.AdmitRequestID {
-		p := s.pending
-		s.pending = nil
+	if p := s.signableByID(ov.override.AdmitRequestID); p != nil {
+		// only the admitted proposal demotes; other signable
+		// proposals keep their spots and nonces.
+		s.removeSignable(p)
 		p.nonce = nil
 		p.expiresAt = time.Time{}
 		// fresh queue wait from demotion: oz already spent
@@ -643,18 +708,22 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 // promoteQueueLocked is the queue engine, run whenever state
 // changes (resolve, expiry, cancel, ssh grant end, override
 // sweep, relay cycle, status poll): expire queued entries,
-// sweep the override, expire a lapsed signable proposal, then
-// promote the head if nothing blocks it. a head that fails
-// promotion caps resolves refused and the next head is tried —
-// fifo order is preserved, a dead entry does not wedge the
-// queue. caller holds approve.mu.
+// sweep the override, expire lapsed signable proposals, then
+// promote fifo while signable spots remain and the head is
+// not blocked. a blocked head (cooldown, ssh cap reservation,
+// ssh unavailable) stops promotion for everything behind it;
+// existing signable proposals are never demoted by a
+// cooldown. a head that fails promotion caps resolves
+// refused and the next head is tried — fifo order is
+// preserved, a dead entry does not wedge the queue. caller
+// holds approve.mu.
 func (a *agent) promoteQueueLocked(now time.Time) {
 	s := a.approve
 	a.expireSSHIfNeeded(now)
 	a.sweepOverrideLocked(now)
 	a.expireQueueLocked(now)
-	a.expireSignableLocked(now)
-	for s.pending == nil && len(s.queue) > 0 {
+	a.expireSignablesLocked(now)
+	for len(s.signables) < a.maxSignable() && len(s.queue) > 0 {
 		head := s.queue[0]
 		if a.headBlockedReasonLocked(head, now) != "" {
 			return
@@ -675,9 +744,8 @@ func (a *agent) promoteQueueLocked(now time.Time) {
 			})
 			continue
 		}
-		s.pending = head
+		s.signables = append(s.signables, head)
 		a.kickRelay()
-		return
 	}
 }
 
@@ -691,7 +759,7 @@ func (a *agent) promoteQueue() {
 }
 
 // cancelQueuedLocked removes one queued entry by request id.
-// the signable proposal is not cancellable here (denial /
+// a signable proposal is not cancellable here (denial /
 // revoke-all own that). returns the cancelled proposal or nil.
 // caller holds approve.mu.
 func (a *agent) cancelQueuedLocked(requestID, caller, reason string, now time.Time) *pendingProposal {
@@ -727,7 +795,7 @@ func (a *agent) cancelQueuedProposal(requestID, reason string) (map[string]any, 
 	defer s.mu.Unlock()
 	now := s.now()
 	a.promoteQueueLocked(now)
-	if s.pending != nil && s.pending.requestID == requestID {
+	if s.signableByID(requestID) != nil {
 		return nil, errors.New("proposal is signable, not queued; it resolves by oz's approval/denial, expiry, or revoke-all, not caller cancel")
 	}
 	p := a.cancelQueuedLocked(requestID, a.cfg.TokenID, "cancelled by caller: "+reason, now)
@@ -796,7 +864,7 @@ func (a *agent) processSignedCancel(msg signedMessage, source string) (map[strin
 	}
 	s.burnedNonces[msg.Nonce] = now
 	a.promoteQueueLocked(now)
-	if s.pending != nil && s.pending.requestID == msg.RequestID {
+	if s.signableByID(msg.RequestID) != nil {
 		return refuse(errors.New("proposal is signable, not queued; deny it or revoke-all instead"))
 	}
 	p := a.cancelQueuedLocked(msg.RequestID, "oz-phone-passkey", "cancelled by oz from the queue view", now)
@@ -910,17 +978,22 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 		// a fresh override may supersede a live one only to
 		// raise the cap further for another specific blocked
 		// proposal (oz Dec 24, 2026). a still-signable admitted
-		// proposal refuses below on the signable slot, so no
-		// separate admitted-state gate is needed.
+		// proposal no longer blocks this (multiple signable,
+		// oz Dec 30, 2026): it holds a cap reservation the
+		// new max must exceed, checked below.
 		if ov.MaxLiveSSH <= s.override.override.MaxLiveSSH {
 			return refuse(fmt.Errorf("ssh cap override %s is already live until %s (max_live_ssh %d); a new override must raise the cap further",
 				s.override.override.ID, s.override.override.ExpiresAt.UTC().Format(time.RFC3339), s.override.override.MaxLiveSSH))
 		}
 		supersedes = s.override.override.ID
 	}
-	if s.pending != nil {
-		return refuse(fmt.Errorf("%s proposal %s is signable; cap override admits only the blocked queue head when no proposal is signable",
-			s.pending.kind, s.pending.requestID))
+	// other signable proposals do not block admission: the
+	// override admits the specific blocked head beside them.
+	// max_signable still bounds the signable list — the
+	// override raises the ssh cap, not that bound.
+	if len(s.signables) >= a.maxSignable() {
+		return refuse(fmt.Errorf("signable list full (%d of max_signable %d); cap override admits the blocked head only into a free signable spot — sign, deny, or wait out a signable proposal, then sign a fresh override",
+			len(s.signables), a.maxSignable()))
 	}
 	if len(s.queue) == 0 || s.queue[0].requestID != ov.AdmitRequestID {
 		return refuse(fmt.Errorf("cap_override admits %q, which is not the queue head; fifo order stands (cancel entries ahead of it to unblock)",
@@ -936,9 +1009,9 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 		}
 		return refuse(fmt.Errorf("queue head is blocked (%s), not on the ssh cap; cap override does not admit it", reason))
 	}
-	if ov.MaxLiveSSH <= len(a.liveSSHGrants()) {
-		return refuse(fmt.Errorf("cap_override max_live_ssh %d does not exceed the %d live ssh grants; it would admit nothing",
-			ov.MaxLiveSSH, len(a.liveSSHGrants())))
+	if reserved := len(a.liveSSHGrants()) + s.signableSSHCount(); ov.MaxLiveSSH <= reserved {
+		return refuse(fmt.Errorf("cap_override max_live_ssh %d does not exceed the %d live + signable-reserved ssh grants; it would admit nothing",
+			ov.MaxLiveSSH, reserved))
 	}
 	signed := *ov
 	signed.IssuedAt = issued
@@ -958,7 +1031,8 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 		},
 	})
 	a.promoteQueueLocked(now)
-	if s.pending == nil || s.pending.requestID != ov.AdmitRequestID {
+	admitted := s.signableByID(ov.AdmitRequestID)
+	if admitted == nil {
 		// promotion refused the head (caps); the signed raise
 		// still stands until its expiry. report that plainly.
 		return map[string]any{
@@ -976,23 +1050,23 @@ func (a *agent) processCapOverride(msg signedMessage, source string) (map[string
 		},
 	})
 	a.kickRelay()
-	view := a.proposalViewLocked(s.pending)
+	view := a.proposalViewLocked(admitted)
 	view["status"] = "admitted"
 	view["override_id"] = ov.ID
 	view["key_name"] = ap.Name
 	return view, nil
 }
 
-// cancelAllProposalsLocked cancels the signable proposal and
-// every queued entry (revoke-all): a revoke that left a queue
-// to promote and buzz oz a minute later would not be a revoke.
-// also ends any cap override. caller holds approve.mu.
+// cancelAllProposalsLocked cancels every signable proposal
+// and every queued entry (revoke-all): a revoke that left a
+// queue to promote and buzz oz a minute later would not be a
+// revoke. also ends any cap override. caller holds approve.mu.
 func (a *agent) cancelAllProposalsLocked(caller, reason string, now time.Time) []string {
 	s := a.approve
 	cancelled := []string{}
-	if s.pending != nil {
-		p := s.pending
-		s.pending = nil
+	signables := s.signables
+	s.signables = nil
+	for _, p := range signables {
 		cancelled = append(cancelled, p.requestID)
 		s.setOutcomeLocked(&proposalOutcome{
 			requestID: p.requestID, status: "revoked", kind: p.kind, version: p.version(),
@@ -1037,7 +1111,9 @@ func (a *agent) cancelAllProposalsLocked(caller, reason string, now time.Time) [
 }
 
 // blockedProposalPayloadLocked is the relay payload for a
-// blocked queue head (no signable proposal): status blocked,
+// blocked queue head (held by cap reservation / cooldown /
+// ssh availability, possibly beside other signable
+// proposals): status blocked,
 // the provisional proposal object for the page card, embedded
 // queue state, approver ids for the override ceremony — and
 // deliberately no nonce/challenge/canonical bytes, because a

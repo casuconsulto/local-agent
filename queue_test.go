@@ -176,12 +176,12 @@ func TestProposalQueueFIFOAndPromotion(t *testing.T) {
 	// with a fresh nonce, fresh 15m signable ttl, and a grant
 	// clock that starts at promotion, not queue time.
 	rig.agent.approve.now = func() time.Time { return base.Add(10 * time.Minute) }
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	signed := cloneGrant(pending.grant)
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
 		t.Fatal(err)
 	}
-	promoted := rig.agent.approve.pending
+	promoted := rig.agent.approve.firstSignable()
 	if promoted == nil || promoted.requestID != third["request_id"] {
 		t.Fatalf("promoted: %+v", promoted)
 	}
@@ -243,7 +243,7 @@ func TestQueueDenialCooldownAndExpiry(t *testing.T) {
 		!strings.Contains(st["detail"].(string), "queued") {
 		t.Fatalf("queued expiry status: %v", st)
 	}
-	if rig.agent.approve.pending != nil || len(rig.agent.approve.queue) != 0 {
+	if rig.agent.approve.firstSignable() != nil || len(rig.agent.approve.queue) != 0 {
 		t.Fatal("expiry left proposal state behind")
 	}
 }
@@ -263,9 +263,15 @@ func overrideMessage(t *testing.T, rig *testRig, auth *testAuthenticator, ov *ca
 
 func approveSSHProposal(t *testing.T, rig *testRig, auth *testAuthenticator) map[string]any {
 	t.Helper()
-	pending := rig.agent.approve.pending
-	if pending == nil || pending.kind != "ssh" {
-		t.Fatalf("approveSSHProposal with pending %+v", pending)
+	var pending *pendingProposal
+	for _, p := range rig.agent.approve.signables {
+		if p.kind == "ssh" {
+			pending = p
+			break
+		}
+	}
+	if pending == nil {
+		t.Fatalf("approveSSHProposal with signables %+v", rig.agent.approve.signables)
 	}
 	signed := *pending.ssh
 	result, err := rig.agent.processSignedMessage(sshMessage(t, rig, auth, &signed), "relay")
@@ -338,7 +344,7 @@ func TestSSHCapBlockedOverrideAdmission(t *testing.T) {
 			t.Fatalf("override %s accepted", name)
 		}
 	}
-	if rig.agent.approve.pending != nil {
+	if rig.agent.approve.firstSignable() != nil {
 		t.Fatal("refused override admitted a proposal")
 	}
 
@@ -463,7 +469,7 @@ func TestCapOverrideExpiryDemotesAndDenialKeepsCap(t *testing.T) {
 	if _, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, ov), "relay"); err != nil {
 		t.Fatal(err)
 	}
-	if rig.agent.approve.pending == nil {
+	if rig.agent.approve.firstSignable() == nil {
 		t.Fatal("override did not admit")
 	}
 	// override lapses before approval: demote to blocked head,
@@ -648,10 +654,10 @@ func TestQueueStatePayloadShape(t *testing.T) {
 	}
 	// blocked-head relay payload: queue state embedded, no nonce.
 	work := rig.agent.snapshotRelayWork()
-	if work.proposalID != blocked["request_id"] {
-		t.Fatalf("snapshot id: %v", work.proposalID)
+	if len(work.proposals) != 1 || work.proposals[0].id != blocked["request_id"] || !work.proposals[0].blocked {
+		t.Fatalf("snapshot proposals: %+v", work.proposals)
 	}
-	payload := work.proposalPayload
+	payload := work.proposals[0].payload
 	if payload["status"] != "blocked" || payload["nonce_b64url"] != nil ||
 		payload["challenge_b64url"] != nil || payload["canonical_bytes"] != nil {
 		t.Fatalf("blocked payload signable fields: %v", payload)
@@ -660,7 +666,7 @@ func TestQueueStatePayloadShape(t *testing.T) {
 	if !ok {
 		t.Fatalf("queue state type: %T", payload["queue"])
 	}
-	for _, key := range []string{"max_live_ssh", "live_ssh_grants", "signable", "queued", "cap_override"} {
+	for _, key := range []string{"max_live_ssh", "max_signable", "live_ssh_grants", "signables", "signable", "queued", "cap_override"} {
 		if _, present := queue[key]; !present {
 			t.Fatalf("queue state missing %s: %v", key, queue)
 		}
@@ -899,7 +905,7 @@ func TestCapOverridePersistsAndSignableFrees(t *testing.T) {
 	approveSSHProposal(t, rig, auth)
 	// signing moved second signable -> live grant; the signable
 	// slot freed immediately for the queued grant.
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	if pending == nil || pending.requestID != behind["request_id"] {
 		t.Fatalf("signable slot did not free on signing: %+v", pending)
 	}
@@ -910,7 +916,7 @@ func TestCapOverridePersistsAndSignableFrees(t *testing.T) {
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
 		t.Fatal(err)
 	}
-	if rig.agent.approve.pending != nil {
+	if rig.agent.approve.firstSignable() != nil {
 		t.Fatal("signable slot not empty after grant approval")
 	}
 
@@ -988,32 +994,40 @@ func TestCapOverridePersistsAndSignableFrees(t *testing.T) {
 // oz Dec 30, 2026 uncap: "i really think we should just remove
 // the cap on ssh grants lol.. or keep one but make it
 // unrealistically high" — defaults 64/64, both settings
-// validated 1..256, cap override ceiling 256. the 1 signable
-// slot is untouched (queue mechanics tests pin cap 1 / queue 8
-// in the rig; production defaults are asserted here).
+// validated 1..256, cap override ceiling 256. multisignable
+// amendment later that day: "also only one signable slot is
+// a problem" — settings.max_signable default 64, validated
+// 1..256 (queue mechanics tests pin cap 1 / queue 8 /
+// max_signable 1 in the rig; production defaults asserted
+// here).
 func TestUncapDefaultsAndRanges(t *testing.T) {
 	var s agentSettings
 	s.applyDefaults()
-	if s.MaxLiveSSH != 64 || s.QueueMaxQueued != 64 {
-		t.Fatalf("defaults max_live_ssh=%d queue_max_queued=%d, want 64/64", s.MaxLiveSSH, s.QueueMaxQueued)
+	if s.MaxLiveSSH != 64 || s.QueueMaxQueued != 64 || s.MaxSignable != 64 {
+		t.Fatalf("defaults max_live_ssh=%d queue_max_queued=%d max_signable=%d, want 64/64/64",
+			s.MaxLiveSSH, s.QueueMaxQueued, s.MaxSignable)
 	}
 	if err := s.validate(); err != nil {
 		t.Fatalf("default settings invalid: %v", err)
 	}
 	for _, v := range []int{1, 64, 256} {
-		s.MaxLiveSSH, s.QueueMaxQueued = v, v
+		s.MaxLiveSSH, s.QueueMaxQueued, s.MaxSignable = v, v, v
 		if err := s.validate(); err != nil {
-			t.Fatalf("settings %d/%d refused: %v", v, v, err)
+			t.Fatalf("settings %d/%d/%d refused: %v", v, v, v, err)
 		}
 	}
 	for _, v := range []int{-1, 257} {
-		s.MaxLiveSSH, s.QueueMaxQueued = v, 64
+		s.MaxLiveSSH, s.QueueMaxQueued, s.MaxSignable = v, 64, 64
 		if err := s.validate(); err == nil {
 			t.Fatalf("max_live_ssh %d accepted", v)
 		}
-		s.MaxLiveSSH, s.QueueMaxQueued = 64, v
+		s.MaxLiveSSH, s.QueueMaxQueued, s.MaxSignable = 64, v, 64
 		if err := s.validate(); err == nil {
 			t.Fatalf("queue_max_queued %d accepted", v)
+		}
+		s.MaxLiveSSH, s.QueueMaxQueued, s.MaxSignable = 64, 64, v
+		if err := s.validate(); err == nil {
+			t.Fatalf("max_signable %d accepted", v)
 		}
 	}
 	if capOverrideMaxLive != 256 {
@@ -1060,5 +1074,312 @@ func TestCapOverrideAboveOldCeiling(t *testing.T) {
 	approveSSHProposal(t, rig, auth) // admitted proposal signs -> live
 	if got := len(rig.agent.liveSSHGrants()); got != 2 {
 		t.Fatalf("live = %d, want 2", got)
+	}
+}
+
+// oz Dec 30, 2026 22:14 multisignable: "also only one
+// signable slot is a problem" + "after i sign something it
+// should free up its spot while it is running". two proposals
+// are signable at once with distinct nonces/challenges;
+// signing the second frees only its spot — the first stays
+// signable with its nonce intact and the queued third
+// promotes into the freed spot immediately. revoke-all then
+// cancels every remaining signable + queued proposal.
+func TestMultipleSignableSimultaneousSignFreesSpot(t *testing.T) {
+	rig := newTestRig(t)
+	rig.agent.cfg.Settings.MaxSignable = 2
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+	base := time.Now().UTC().Truncate(time.Second)
+	rig.agent.approve.now = func() time.Time { return base }
+
+	first := propose(t, rig, grantReq(rig, "first"))
+	resetProposalRate(rig)
+	second := propose(t, rig, grantReq(rig, "second"))
+	for _, view := range []map[string]any{first, second} {
+		if view["status"] != "pending" || view["nonce_b64url"] == nil || view["challenge_b64url"] == nil {
+			t.Fatalf("simultaneous signable view: %v", view)
+		}
+	}
+	if first["request_id"] == second["request_id"] ||
+		first["nonce_b64url"] == second["nonce_b64url"] ||
+		first["challenge_b64url"] == second["challenge_b64url"] {
+		t.Fatalf("signable proposals share identity/nonce/challenge: %v vs %v", first, second)
+	}
+	queue := second["queue"].(map[string]any)
+	signables := queue["signables"].([]map[string]any)
+	if queue["max_signable"] != 2 || len(signables) != 2 ||
+		signables[0]["request_id"] != first["request_id"] ||
+		signables[1]["request_id"] != second["request_id"] ||
+		queue["signable"].(map[string]any)["request_id"] != first["request_id"] {
+		t.Fatalf("queue state signables/signable/max_signable: %v", queue)
+	}
+	if st := rig.agent.proposalStatus(second["request_id"].(string)); st["status"] != "pending" || st["signable"] != true {
+		t.Fatalf("second status: %v", st)
+	}
+
+	resetProposalRate(rig)
+	third := propose(t, rig, grantReq(rig, "third"))
+	if third["status"] != "queued" || third["position"] != 1 || third["nonce_b64url"] != nil {
+		t.Fatalf("third at max_signable=2: %v", third)
+	}
+	assertBlockedBy(t, third, blockedSignable, first["request_id"].(string), "grant")
+	// a signable proposal still cannot be caller-cancelled.
+	if _, err := rig.agent.cancelQueuedProposal(first["request_id"].(string), "nope"); err == nil {
+		t.Fatal("signable proposal caller-cancelled")
+	}
+
+	firstNonce := b64urlEncode(rig.agent.approve.signableByID(first["request_id"].(string)).nonce)
+	secondSigned := cloneGrant(rig.agent.approve.signableByID(second["request_id"].(string)).grant)
+	msg := approvalMessage(t, rig, auth, secondSigned)
+	result, err := rig.agent.processSignedMessage(msg, "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["status"] != "approved" || result["request_id"] != second["request_id"] {
+		t.Fatalf("sign second: %v", result)
+	}
+	// first remains signable, nonce intact; third promoted
+	// into the freed spot while second's grant runs.
+	if got := len(rig.agent.approve.signables); got != 2 {
+		t.Fatalf("signables after signing second = %d, want 2 (first + promoted third)", got)
+	}
+	firstP := rig.agent.approve.signableByID(first["request_id"].(string))
+	thirdP := rig.agent.approve.signableByID(third["request_id"].(string))
+	if firstP == nil || b64urlEncode(firstP.nonce) != firstNonce {
+		t.Fatalf("first disturbed by signing second: %+v", firstP)
+	}
+	if thirdP == nil || len(thirdP.nonce) != 16 {
+		t.Fatalf("third did not promote into freed spot: %+v", thirdP)
+	}
+	if st := rig.agent.proposalStatus(third["request_id"].(string)); st["status"] != "pending" {
+		t.Fatalf("third status after promotion: %v", st)
+	}
+	// replaying second's answer burns nothing of first/third.
+	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
+		t.Fatal("replayed approval accepted")
+	}
+	if rig.agent.approve.signableByID(first["request_id"].(string)) == nil ||
+		rig.agent.approve.signableByID(third["request_id"].(string)) == nil {
+		t.Fatal("replay burned another signable proposal")
+	}
+
+	// revoke-all cancels every signable and queued proposal.
+	resetProposalRate(rig)
+	fourth := propose(t, rig, grantReq(rig, "fourth queued"))
+	if fourth["status"] != "queued" {
+		t.Fatalf("fourth view: %v", fourth)
+	}
+	nonce, _ := randomBytes(16)
+	challenge := challengeFor(revokeCanonicalBytes(rig.agent.cfg.NodeName, base), nonce, rig.agent.cfg.NodeName)
+	a := auth.assertion(t, challenge)
+	if _, err := rig.agent.processSignedMessage(signedMessage{
+		Kind: "revoke_all", NodeID: rig.agent.cfg.NodeName,
+		IssuedAt: base.Format(time.RFC3339), Nonce: b64urlEncode(nonce),
+		Assertion: &a,
+	}, "relay"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rig.agent.approve.signables) != 0 || len(rig.agent.approve.queue) != 0 {
+		t.Fatal("revoke-all left signable/queued proposals")
+	}
+	for _, view := range []map[string]any{first, third, fourth} {
+		if st := rig.agent.proposalStatus(view["request_id"].(string)); st["status"] != "revoked" {
+			t.Fatalf("status after revoke-all: %v", st)
+		}
+	}
+}
+
+// denial cooldown with multiple signable: no new promotions
+// during cooldown, but signable proposals already presented
+// remain signable (cooldown gates new asks, it does not
+// retroactively withdraw asks oz already holds). signing a
+// remaining signable clears the cooldown and promotion
+// resumes immediately.
+func TestMultipleSignableDenialCooldownKeepsExisting(t *testing.T) {
+	rig := newTestRig(t)
+	rig.agent.cfg.Settings.MaxSignable = 2
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+	base := time.Now().UTC().Truncate(time.Second)
+	rig.agent.approve.now = func() time.Time { return base }
+
+	first := propose(t, rig, grantReq(rig, "first"))
+	resetProposalRate(rig)
+	second := propose(t, rig, grantReq(rig, "second"))
+	resetProposalRate(rig)
+	third := propose(t, rig, grantReq(rig, "third"))
+	secondNonce := b64urlEncode(rig.agent.approve.signableByID(second["request_id"].(string)).nonce)
+
+	if _, err := rig.agent.processSignedMessage(
+		denialMessageFor(t, rig, auth, first["request_id"].(string), "no"), "relay"); err != nil {
+		t.Fatal(err)
+	}
+	// second remains signable with its nonce; third does not
+	// promote into the freed spot during cooldown.
+	secondP := rig.agent.approve.signableByID(second["request_id"].(string))
+	if secondP == nil || b64urlEncode(secondP.nonce) != secondNonce {
+		t.Fatalf("existing signable withdrawn by cooldown: %+v", secondP)
+	}
+	st := rig.agent.proposalStatus(third["request_id"].(string))
+	if st["status"] != "blocked" {
+		t.Fatalf("third during cooldown: %v", st)
+	}
+	assertBlockedBy(t, st, blockedOnCooldown, first["request_id"].(string), "grant")
+	resetProposalRate(rig)
+	if _, err := rig.agent.proposeGrant(grantReq(rig, "fresh during cooldown")); err == nil ||
+		!strings.Contains(err.Error(), "denial cooldown") {
+		t.Fatalf("fresh proposal during cooldown: %v", err)
+	}
+	// signing the remaining signable clears the cooldown;
+	// third promotes into a freed spot at once.
+	signed := cloneGrant(secondP.grant)
+	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
+		t.Fatal(err)
+	}
+	if rig.agent.approve.signableByID(third["request_id"].(string)) == nil {
+		t.Fatal("third did not promote after approval cleared cooldown")
+	}
+}
+
+// cap override admits the specific blocked ssh head beside
+// another signable proposal (max_signable still bounds the
+// list; the override raises only the ssh cap).
+func TestCapOverrideAdmitsBesideOtherSignable(t *testing.T) {
+	rig := newTestRig(t) // rig pins max_live_ssh 1
+	rig.agent.cfg.Settings.MaxSignable = 4
+	enableSSH(t, rig)
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	resetProposalRate(rig)
+	if _, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t))); err != nil {
+		t.Fatal(err)
+	}
+	approveSSHProposal(t, rig, auth) // live 1, cap 1
+
+	resetProposalRate(rig)
+	other := propose(t, rig, grantReq(rig, "other signable"))
+	if other["status"] != "pending" {
+		t.Fatalf("other view: %v", other)
+	}
+	resetProposalRate(rig)
+	blocked, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked["status"] != "blocked" || blocked["blocked_reason"] != blockedOnCap {
+		t.Fatalf("blocked ssh beside signable grant: %v", blocked)
+	}
+	resetProposalRate(rig)
+	behind := propose(t, rig, grantReq(rig, "behind ssh"))
+	if behind["status"] != "queued" || behind["position"] != 2 {
+		t.Fatalf("behind view: %v", behind)
+	}
+	// relay snapshot posts/polls the signable grant AND the
+	// blocked head; the queued grant behind is coalesced-only.
+	work := rig.agent.snapshotRelayWork()
+	if len(work.proposals) != 2 || work.proposals[0].id != other["request_id"] ||
+		work.proposals[1].id != blocked["request_id"] || !work.proposals[1].blocked {
+		t.Fatalf("snapshot proposals: %+v", work.proposals)
+	}
+	if len(work.queuedResponseIDs) != 1 || work.queuedResponseIDs[0] != behind["request_id"] {
+		t.Fatalf("queued response ids: %v", work.queuedResponseIDs)
+	}
+
+	mkOverride := func(id string, max int) *capOverride {
+		return &capOverride{
+			Action: "cap_override", AdmitRequestID: blocked["request_id"].(string),
+			ID: id, IssuedAt: now, ExpiresAt: now.Add(2 * time.Hour),
+			MaxLiveSSH: max, NodeID: rig.agent.cfg.NodeName,
+		}
+	}
+	// a full signable list still bounds admission.
+	rig.agent.cfg.Settings.MaxSignable = 1
+	if _, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, mkOverride("ov-full", 2)), "relay"); err == nil ||
+		!strings.Contains(err.Error(), "max_signable") {
+		t.Fatalf("override into full signable list: %v", err)
+	}
+	rig.agent.cfg.Settings.MaxSignable = 4
+	result, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, mkOverride("ov-beside", 2)), "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["status"] != "admitted" || result["request_id"] != blocked["request_id"] {
+		t.Fatalf("admission beside other signable: %v", result)
+	}
+	if rig.agent.approve.signableByID(other["request_id"].(string)) == nil ||
+		rig.agent.approve.signableByID(blocked["request_id"].(string)) == nil {
+		t.Fatal("admitted ssh / other signable missing after override")
+	}
+	// fifo promotion continues while spots remain: the grant
+	// behind the admitted head is signable too.
+	if rig.agent.approve.signableByID(behind["request_id"].(string)) == nil {
+		t.Fatal("behind grant did not promote while signable spots remained")
+	}
+	approveSSHProposal(t, rig, auth)
+	if got := len(rig.agent.liveSSHGrants()); got != 2 {
+		t.Fatalf("live ssh = %d, want 2", got)
+	}
+	if rig.agent.approve.signableByID(other["request_id"].(string)) == nil {
+		t.Fatal("other signable disturbed by signing admitted ssh")
+	}
+}
+
+// signable ssh proposals reserve cap slots: live + signable
+// ssh never exceeds max_live_ssh, so oz signing every
+// signable ssh proposal cannot over-admit. dropping a
+// signable duplicate (coalesced) frees its reservation and
+// promotes the blocked head.
+func TestSignableSSHReservesCapSlot(t *testing.T) {
+	rig := newTestRig(t)
+	rig.agent.cfg.Settings.MaxSignable = 4
+	rig.agent.cfg.Settings.MaxLiveSSH = 2
+	enableSSH(t, rig)
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+
+	proposeSSH := func() map[string]any {
+		t.Helper()
+		resetProposalRate(rig)
+		view, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	first := proposeSSH()
+	second := proposeSSH()
+	if first["status"] != "pending" || second["status"] != "pending" {
+		t.Fatalf("two signable ssh at cap 2: %v / %v", first, second)
+	}
+	third := proposeSSH()
+	if third["status"] != "blocked" || third["blocked_reason"] != blockedOnCap {
+		t.Fatalf("third ssh over live+reserved cap: %v", third)
+	}
+	assertBlockedBy(t, third, blockedOnCap, first["request_id"].(string), "ssh")
+
+	approveSSHProposal(t, rig, auth) // first: live 1 + reserved 1 = cap 2
+	if st := rig.agent.proposalStatus(third["request_id"].(string)); st["status"] != "blocked" {
+		t.Fatalf("third after first signed: %v", st)
+	}
+	// coalesced drop of the second signable (not the first)
+	// frees its reservation; third promotes.
+	if !rig.agent.processCoalescedNotice(coalescedNotice{
+		Kind: "coalesced", RequestID: second["request_id"].(string),
+		PrimaryRequestID: first["request_id"].(string), Resolution: "approved", AskCount: 2,
+	}, second["request_id"].(string)) {
+		t.Fatal("coalesced drop of signable ssh refused")
+	}
+	if st := rig.agent.proposalStatus(second["request_id"].(string)); st["status"] != "coalesced" {
+		t.Fatalf("second status: %v", st)
+	}
+	if rig.agent.approve.signableByID(third["request_id"].(string)) == nil {
+		t.Fatal("third did not promote after reservation freed")
+	}
+	approveSSHProposal(t, rig, auth) // third signs: live 2 = cap, never over
+	if got := len(rig.agent.liveSSHGrants()); got != 2 {
+		t.Fatalf("live ssh = %d, want 2", got)
 	}
 }

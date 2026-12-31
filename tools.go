@@ -144,7 +144,7 @@ func proposalToolDefs() []toolDef {
 		return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
 	}
 	return []toolDef{
-		{"grant_propose", "propose an exact grant scope for oz to approve, narrow, or deny from his phone with a passkey signature. exposes nothing and issues nothing; one signable request at a time across kinds, up to 64 more queued fifo (queued proposals carry no nonce and expire after 4h; signable ttl 15 minutes from promotion), denial cooldown. ask oz in chat first, with the exact scope and why",
+		{"grant_propose", "propose an exact grant scope for oz to approve, narrow, or deny from his phone with a passkey signature. exposes nothing and issues nothing; up to 64 signable requests at once across kinds (settings.max_signable, default 64; signing one frees its spot immediately), up to 64 more queued fifo (queued proposals carry no nonce and expire after 4h; signable ttl 15 minutes from promotion), denial cooldown. ask oz in chat first, with the exact scope and why",
 			schema(map[string]any{
 				"verbs":           strArray("verbs to propose, subset of C U D"),
 				"paths":           strArray("absolute path scopes (existing directories inside allow roots)"),
@@ -155,17 +155,17 @@ func proposalToolDefs() []toolDef {
 				"recursive_paths": strArray("exact paths recursive dir_delete may remove (must match a paths entry)"),
 				"reason":          prop("string", "why this grant, shown to oz on the approval page and audited"),
 			}, "verbs", "paths", "reason")},
-		{"grant_status", "status of a grant, update, exec, or ssh proposal (result carries kind): pending (signable), queued, blocked, cancelled, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown; result carries queue state {max_live_ssh, live_ssh_grants, signable, queued, cap_override}. omit request_id for the latest",
+		{"grant_status", "status of a grant, update, exec, or ssh proposal (result carries kind): pending (signable), queued, blocked, cancelled, approved, denied (with oz's denial text if any), expired, refused, update_failed, applied, rolled_back, or unknown; result carries queue state {max_live_ssh, max_signable, live_ssh_grants, signables, signable (first, compat), queued, cap_override}. omit request_id for the latest",
 			schema(map[string]any{
 				"request_id": prop("string", "request id from grant_propose, update_propose, exec_propose, or ssh_propose (optional)"),
 			})},
-		{"proposal_cancel", "withdraw one of your queued proposals by request_id (fifo queue, phase 3.6): removes the queued entry so the next can promote. the signable proposal cannot be caller-cancelled; it resolves by oz's approval/denial, expiry, or revoke-all. confirm + reason required",
+		{"proposal_cancel", "withdraw one of your queued proposals by request_id (fifo queue, phase 3.6): removes the queued entry so the next can promote. a signable proposal cannot be caller-cancelled; it resolves by oz's approval/denial, expiry, or revoke-all. confirm + reason required",
 			schema(map[string]any{
 				"request_id": prop("string", "queued proposal request id to withdraw"),
 				"confirm":    prop("boolean", "must be true"),
 				"reason":     prop("string", "why withdraw it, recorded in the audit log"),
 			}, "request_id", "confirm", "reason")},
-		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; one signable request across kinds, up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the version, changelog, and why",
+		{"update_propose", "propose an exact agent self-update release for oz to approve or deny from his phone with a passkey signature. exposes nothing, issues nothing, downloads nothing; up to 64 signable requests at once across kinds (settings.max_signable, default 64), up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the version, changelog, and why",
 			schema(map[string]any{
 				"version":    prop("string", "release version, semver-ish x.y.z[-prerelease]; must be newer than running unless rollback=true (then equal or older)"),
 				"url":        prop("string", "exactly https://github.com/ozmos343/local-agent/releases/download/<tag>/local-agent-windows-amd64.zip with tag v<version> or <version>"),
@@ -174,7 +174,7 @@ func proposalToolDefs() []toolDef {
 				"changelog":  prop("string", "what changed, max 500 chars; oz reads it on the approval page"),
 				"rollback":   prop("boolean", "true only for a downgrade or same-version reinstall; the approval page labels it rollback/reinstall"),
 			}, "version", "url", "zip_sha256", "exe_sha256", "changelog")},
-		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; one signable request across grant, update, exec, and ssh, up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
+		{"exec_propose", "legacy/internal route only: exec proposals normally originate as api intents the agent picks up outbound from the relay; this inbound tool proposes the same exact exec allowlist directly for oz to approve or deny from his phone with a passkey signature: 1-8 entries {program (absolute existing file, never a shell), args (literal strings or typed slots {slot,kind:enum,values} / {slot,kind:int,min,max} / {slot,kind:path,under}), env (names to inherit)}, one cwd inside the allow roots, max_job_seconds (<=14400), max_concurrent (1-2). exposes nothing and issues nothing; up to 64 signable requests at once across grant, update, exec, and ssh (settings.max_signable, default 64), up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the exact programs, argv templates, cwd, and why",
 			schema(map[string]any{
 				"entries":         map[string]any{"type": "array", "description": "1-8 allowlist entries: {program, args, env}", "items": map[string]any{"type": "object"}},
 				"cwd":             prop("string", "existing directory inside an allow root; every job runs there"),
@@ -183,7 +183,7 @@ func proposalToolDefs() []toolDef {
 				"ttl_seconds":     prop("integer", "grant lifetime seconds (window to start jobs; default from config, hard max enforced)"),
 				"reason":          prop("string", "why this exec scope, shown to oz on the approval page and audited"),
 			}, "entries", "cwd", "reason")},
-		{"ssh_propose", "propose a temporary full-shell ssh grant for oz to approve or deny from his phone with a passkey signature: one ephemeral ed25519 public key (generate a fresh keypair per grant; the private key never transits), one cwd inside the allow roots (declared starting directory, shown on the card; sshd does not enforce it), ttl_seconds (default 3600, hard max 14400), reason (the purpose). on approval the key is authorized for the config ssh_user with expiry-time, from=100.64.0.0/10, and no forwarding; this is a full user shell, not a sandbox; ssh concurrency cap defaults to 64 live grants (unrealistically high, effectively uncapped) (an ssh proposal reaching the head while the cap is full queues blocked-on-cap until a grant ends or oz signs a cap override from the approve page queue view). proposals normally originate as api intents picked up outbound from the relay; this inbound tool is the same gate. exposes nothing and issues nothing; one signable request across grant, update, exec, and ssh, up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the purpose, cwd, ttl, and key fingerprint",
+		{"ssh_propose", "propose a temporary full-shell ssh grant for oz to approve or deny from his phone with a passkey signature: one ephemeral ed25519 public key (generate a fresh keypair per grant; the private key never transits), one cwd inside the allow roots (declared starting directory, shown on the card; sshd does not enforce it), ttl_seconds (default 3600, hard max 14400), reason (the purpose). on approval the key is authorized for the config ssh_user with expiry-time, from=100.64.0.0/10, and no forwarding; this is a full user shell, not a sandbox; ssh concurrency cap defaults to 64 live grants (unrealistically high, effectively uncapped) (an ssh proposal reaching the head while the cap is full queues blocked-on-cap until a grant ends or oz signs a cap override from the approve page queue view). proposals normally originate as api intents picked up outbound from the relay; this inbound tool is the same gate. exposes nothing and issues nothing; up to 64 signable requests at once across grant, update, exec, and ssh (settings.max_signable, default 64), up to 64 queued fifo, 15-minute signable expiry from promotion, denial cooldown. ask oz in chat first, with the purpose, cwd, ttl, and key fingerprint",
 			schema(map[string]any{
 				"public_key":  prop("string", "exactly one ed25519 public key, ssh-ed25519 <base64>, no comment"),
 				"cwd":         prop("string", "existing directory inside an allow root; declared starting directory"),
@@ -641,7 +641,8 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 		}
 		a.approve.mu.Lock()
 		a.promoteQueueLocked(a.approve.now())
-		pending := a.approve.pending != nil
+		pending := len(a.approve.signables) > 0
+		signableCount := len(a.approve.signables)
 		queued := len(a.approve.queue)
 		queueState := a.queueStateLocked(a.approve.now())
 		approvers := a.approve.activeApprovers()
@@ -652,6 +653,7 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"tools":          len(a.listTools()), "allow_roots": len(a.policy.allowRoots),
 			"live_grants": n, "live_exec_grants": len(execGrants),
 			"running_exec_jobs": runningJobs, "pending_proposal": pending,
+			"signable_proposals": signableCount, "max_signable": a.maxSignable(),
 			"queued_proposals": queued, "queue": queueState,
 			"ssh_available": sshAvailable, "live_ssh_grant": sshGrant != nil,
 			"live_ssh_grants": len(sshGrants), "max_live_ssh": a.sshEffectiveCap(time.Now()),

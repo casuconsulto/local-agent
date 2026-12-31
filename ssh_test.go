@@ -93,7 +93,15 @@ func sshReq(rig *testRig, key string) sshRequest {
 
 func sshMessage(t *testing.T, rig *testRig, auth *testAuthenticator, signed *sshGrant) signedMessage {
 	t.Helper()
-	p := rig.agent.approve.pending
+	var p *pendingProposal
+	for _, q := range rig.agent.approve.signables {
+		if q.kind == "ssh" && q.ssh.ID == signed.ID {
+			p = q
+		}
+	}
+	if p == nil {
+		p = rig.agent.approve.firstSignable()
+	}
 	if p == nil {
 		t.Fatal("sshMessage with no pending proposal")
 	}
@@ -377,7 +385,7 @@ func TestSSHKindConfusionAndDenial(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = view
-	edited := *rig.agent.approve.pending.ssh
+	edited := *rig.agent.approve.firstSignable().ssh
 	edited.TTLSeconds = 14400
 	edited.ExpiresAt = edited.IssuedAt.Add(14400 * time.Second)
 	if _, err := rig.agent.processSignedMessage(sshMessage(t, rig, auth, &edited), "relay"); err == nil {
@@ -627,7 +635,7 @@ func TestSSHIntentPickup(t *testing.T) {
 	driveIntentCycles(t, rig, "ssh intent claimed", func() bool {
 		return len(fake.claimAttempts("intent-ssh-ok")) >= 1
 	})
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	if pending == nil || pending.kind != "ssh" || pending.intentID != "intent-ssh-ok" {
 		t.Fatalf("pending after ssh claim: %+v", pending)
 	}

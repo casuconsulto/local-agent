@@ -24,11 +24,20 @@ import (
 // mailbox (relay.go): it can drop or delay, never forge.
 //
 // invariants enforced here, not by the page or the relay:
-//   - one pending request, 15-minute expiry (oz dec 18, was 5:
-//     missed proposals), 128-bit single-use nonce.
-//     the nonce burns on approve, deny, and garbage alike (a message
-//     addressed to the pending request consumes it whatever it contains),
-//     so a replayed or scope-edited assertion is worthless.
+//   - up to settings.max_signable signable requests at once
+//     (default 64, range 1..256; oz dec 30, 2026: "also only
+//     one signable slot is a problem" + "after i sign
+//     something it should free up its spot while it is
+//     running"), each with its own 15-minute expiry (oz dec
+//     18, was 5: missed proposals) and 128-bit single-use
+//     nonce/challenge. signing one removes only that proposal
+//     from the signable list — its spot frees immediately for
+//     fifo promotion while the signed grant runs, and every
+//     other signable proposal keeps its nonce. a nonce burns
+//     on approve, deny, and garbage alike (a message addressed
+//     to that request consumes it whatever it contains), so a
+//     replayed or scope-edited assertion is worthless; an
+//     answer addressed to no signable request burns nothing.
 //   - denial cooldown ladder after a signed denial (60s, then 5m, then
 //     15m cap on repeated signed denials inside an hour; phase 2b.1);
 //     proposals rate-limited. approval fatigue cannot be farmed by
@@ -312,7 +321,7 @@ type enrollmentSession struct {
 type approveState struct {
 	mu                sync.Mutex
 	now               func() time.Time
-	pending           *pendingProposal   // the one signable proposal, across kinds
+	signables         []*pendingProposal // signable proposals across kinds, promotion order, bounded by settings.max_signable (default 64); each carries its own nonce/challenge/expiry
 	queue             []*pendingProposal // fifo, settings-bounded (default 64), no nonces (queue.go)
 	override          *capOverrideState  // live ssh cap override, if any
 	burnedOverrideIDs map[string]time.Time
@@ -344,6 +353,66 @@ func newApproveState(cfg *config) *approveState {
 		s.approvers, s.loadErr = loadApprovers(s.approversPath)
 	}
 	return s
+}
+
+// maxSignable is the signable-list bound right now
+// (settings.max_signable, default 64, validated 1..256; the
+// fallback covers a zero-value config that never applied
+// defaults).
+func (a *agent) maxSignable() int {
+	if a.cfg.Settings.MaxSignable < 1 {
+		return 64
+	}
+	return a.cfg.Settings.MaxSignable
+}
+
+// firstSignable is the earliest-promoted signable proposal, or
+// nil. queue state's compat `signable` field and status with
+// no request_id name this one; `signables` carries them all.
+// caller holds s.mu (tests read it directly like the old
+// single pending slot).
+func (s *approveState) firstSignable() *pendingProposal {
+	if len(s.signables) == 0 {
+		return nil
+	}
+	return s.signables[0]
+}
+
+func (s *approveState) signableByID(requestID string) *pendingProposal {
+	for _, p := range s.signables {
+		if p.requestID == requestID {
+			return p
+		}
+	}
+	return nil
+}
+
+// removeSignable drops p from the signable list, freeing its
+// spot. every other signable proposal is untouched: its
+// nonce, challenge, and expiry stand.
+func (s *approveState) removeSignable(p *pendingProposal) bool {
+	for i, q := range s.signables {
+		if q == p {
+			s.signables = append(s.signables[:i], s.signables[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// signableSSHCount counts signable ssh proposals. each one
+// reserves a slot against the live ssh cap (queue.go): a
+// signable ssh proposal oz may sign at any moment must not be
+// over-admitted past the cap by promoting another ssh
+// proposal beside it.
+func (s *approveState) signableSSHCount() int {
+	n := 0
+	for _, p := range s.signables {
+		if p.kind == "ssh" {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *approveState) findApprover(credentialID string) *approver {
@@ -429,7 +498,7 @@ func (s *approveState) setOutcomeLocked(o *proposalOutcome) {
 }
 
 // intentProposalOutcome returns the retained outcome for an
-// api-intent request, expiring the pending proposal first so a
+// api-intent request, expiring lapsed signable proposals first so a
 // lapsed intent proposal reports expired without waiting for a
 // status poll. nil while still pending (or unknown).
 func (a *agent) intentProposalOutcome(requestID string) *proposalOutcome {
@@ -469,27 +538,38 @@ func (a *agent) proposalQueueFull() bool {
 	return len(s.queue) >= a.cfg.Settings.QueueMaxQueued
 }
 
-// expireSignableLocked records a lapsed signable proposal as
-// expired. expiry is a denial by silence: R stays untouched, no
-// cooldown (oz never said no; he just was not there). promotion
-// of the queue head is promoteQueueLocked's job (queue.go).
-func (a *agent) expireSignableLocked(now time.Time) {
+// expireSignablesLocked records every lapsed signable
+// proposal as expired, freeing each spot. expiry is a denial
+// by silence: R stays untouched, no cooldown (oz never said
+// no; he just was not there). promotion into the freed spots
+// is promoteQueueLocked's job (queue.go).
+func (a *agent) expireSignablesLocked(now time.Time) {
 	s := a.approve
-	if s.pending == nil || now.Before(s.pending.expiresAt) {
-		return
+	kept := s.signables[:0]
+	var lapsed []*pendingProposal
+	for _, p := range s.signables {
+		if now.Before(p.expiresAt) {
+			kept = append(kept, p)
+		} else {
+			lapsed = append(lapsed, p)
+		}
 	}
-	p := s.pending
-	s.pending = nil
-	s.setOutcomeLocked(&proposalOutcome{
-		requestID: p.requestID, status: "expired", kind: p.kind, version: p.version(),
-		detail: "proposal expired unanswered", intentID: p.intentID,
-		canonicalHash: p.canonicalHash(), at: now,
-	})
-	a.audit.append(auditEntry{
-		Event: "proposal_expired", Caller: "local-agent", Result: "ok",
-		Reason: "proposal expired unanswered: " + p.summary(),
-		Args:   map[string]any{"kind": p.kind, "request_id": p.requestID, "canonical_hash": p.canonicalHash()},
-	})
+	for i := len(kept); i < len(s.signables); i++ {
+		s.signables[i] = nil
+	}
+	s.signables = kept
+	for _, p := range lapsed {
+		s.setOutcomeLocked(&proposalOutcome{
+			requestID: p.requestID, status: "expired", kind: p.kind, version: p.version(),
+			detail: "proposal expired unanswered", intentID: p.intentID,
+			canonicalHash: p.canonicalHash(), at: now,
+		})
+		a.audit.append(auditEntry{
+			Event: "proposal_expired", Caller: "local-agent", Result: "ok",
+			Reason: "proposal expired unanswered: " + p.summary(),
+			Args:   map[string]any{"kind": p.kind, "request_id": p.requestID, "canonical_hash": p.canonicalHash()},
+		})
+	}
 }
 
 func randomBytes(n int) ([]byte, error) {
@@ -507,15 +587,14 @@ func newRequestID(now time.Time) (string, error) {
 }
 
 // proposeGrant is the grant_propose tool: validate against hard caps,
-// canonicalize with the phase 2a encoding, store as the single pending
+// canonicalize with the phase 2a encoding, store as a signable-or-queued
 // request, audit, announce via relay. it exposes nothing and issues
 // nothing; only oz's signature over this exact scope (or a narrowing of
 // it) can turn it into a grant.
 // proposeGateLocked is the shared gate for grant and update
-// proposals (phase 2b.2): approvers store readable, one pending
-// request across kinds, denial cooldown, proposal rate limits. the
+// proposals (phase 2b.2): approvers store readable, denial cooldown, proposal rate limits. the
 // caller audits refusals with its kind-specific args. expire runs
-// here so a lapsed pending never blocks a fresh proposal.
+// here so lapsed signables never block a fresh proposal.
 func (a *agent) proposeGateLocked(now time.Time) error {
 	s := a.approve
 	a.promoteQueueLocked(now)
@@ -524,7 +603,7 @@ func (a *agent) proposeGateLocked(now time.Time) error {
 	}
 	if len(s.queue) >= a.cfg.Settings.QueueMaxQueued {
 		return fmt.Errorf("proposal queue full: %d queued + %d signable across grant, update, exec, and ssh; cancel a queued proposal or wait",
-			len(s.queue), boolToInt(s.pending != nil))
+			len(s.queue), len(s.signables))
 	}
 	if now.Before(s.cooldownUntil) {
 		return fmt.Errorf("denial cooldown until %s; oz said no, ask again later",
@@ -656,36 +735,43 @@ func (a *agent) proposalStatus(requestID string) map[string]any {
 		out["queue"] = a.queueStateLocked(now)
 		return out
 	}
-	if s.pending != nil && (requestID == "" || requestID == s.pending.requestID) {
+	// any signable proposal by id; no id names the first
+	// signable (compat), else the queue head / latest outcome
+	// below.
+	signable := s.firstSignable()
+	if requestID != "" {
+		signable = s.signableByID(requestID)
+	}
+	if signable != nil {
 		out := map[string]any{
 			"status":         "pending",
 			"signable":       true,
-			"kind":           s.pending.kind,
-			"request_id":     s.pending.requestID,
-			"title":          s.pending.title(),
-			"canonical_hash": s.pending.canonicalHash(),
-			"expires_at":     s.pending.expiresAt.UTC().Format(time.RFC3339),
-			"approval_url":   approvalOrigin + "/?request=" + s.pending.requestID,
+			"kind":           signable.kind,
+			"request_id":     signable.requestID,
+			"title":          signable.title(),
+			"canonical_hash": signable.canonicalHash(),
+			"expires_at":     signable.expiresAt.UTC().Format(time.RFC3339),
+			"approval_url":   approvalOrigin + "/?request=" + signable.requestID,
 		}
-		if s.pending.kind == "update" {
-			out["version"] = s.pending.update.Version
-			out["current_version"] = s.pending.update.CurrentVersion
-			out["rollback"] = s.pending.update.Rollback
+		if signable.kind == "update" {
+			out["version"] = signable.update.Version
+			out["current_version"] = signable.update.CurrentVersion
+			out["rollback"] = signable.update.Rollback
 		}
-		if s.pending.kind == "exec" {
-			out["grant_id"] = s.pending.exec.ID
-			out["cwd"] = s.pending.exec.Cwd
-			out["grant_expires_at"] = s.pending.exec.ExpiresAt.UTC().Format(time.RFC3339)
+		if signable.kind == "exec" {
+			out["grant_id"] = signable.exec.ID
+			out["cwd"] = signable.exec.Cwd
+			out["grant_expires_at"] = signable.exec.ExpiresAt.UTC().Format(time.RFC3339)
 		}
-		if s.pending.kind == "ssh" {
-			out["grant_id"] = s.pending.ssh.ID
-			out["cwd"] = s.pending.ssh.Cwd
-			out["user"] = s.pending.ssh.User
-			out["fingerprint"] = s.pending.ssh.fingerprint()
-			out["grant_expires_at"] = s.pending.ssh.ExpiresAt.UTC().Format(time.RFC3339)
+		if signable.kind == "ssh" {
+			out["grant_id"] = signable.ssh.ID
+			out["cwd"] = signable.ssh.Cwd
+			out["user"] = signable.ssh.User
+			out["fingerprint"] = signable.ssh.fingerprint()
+			out["grant_expires_at"] = signable.ssh.ExpiresAt.UTC().Format(time.RFC3339)
 		}
-		if s.pending.intentID != "" {
-			out["intent_id"] = s.pending.intentID
+		if signable.intentID != "" {
+			out["intent_id"] = signable.intentID
 			out["source"] = "api-intent"
 		}
 		return queueState(out)
@@ -855,12 +941,14 @@ func (a *agent) checkSignCountLocked(ap *approver, count uint32) error {
 }
 
 // processProposalAnswer wraps the answer ceremony: whatever the
-// verdict, a resolved signable proposal promotes the queue head
-// (subject to denial cooldown / ssh cap) before the lock drops,
-// so signing moves signable -> live grant and the next proposal
-// is signable — or visibly blocked — immediately (oz Dec 24,
-// 2026). a cap override is untouched by resolution: it lives
-// until its signed expiry or revoke-all (queue.go).
+// verdict, resolving one signable proposal frees its spot and
+// promotes fifo into it (subject to denial cooldown / ssh cap
+// reservation) before the lock drops, so signing moves that
+// proposal signable -> live grant and its spot is reusable
+// while the grant runs (oz Dec 24 + Dec 30, 2026); other
+// signable proposals remain signable with their own nonces.
+// a cap override is untouched by resolution: it lives until
+// its signed expiry or revoke-all (queue.go).
 func (a *agent) processProposalAnswer(msg signedMessage, source string) (map[string]any, error) {
 	s := a.approve
 	s.mu.Lock()
@@ -886,21 +974,20 @@ func (a *agent) processProposalAnswerLocked(msg signedMessage, source string) (m
 		})
 		return nil, err
 	}
-	if s.pending == nil {
-		// replay after burn, answer to an expired request, or noise:
-		// there is no nonce left to spend, so nothing can verify.
-		return refuseUnburned(errors.New("no pending proposal; assertion refused (replayed, expired, or unsolicited)"))
+	p := s.signableByID(msg.RequestID)
+	if p == nil {
+		// replay after burn, answer to an expired/queued/unknown
+		// request, or noise: no signable proposal carries that
+		// request_id, so there is no nonce to spend and no other
+		// signable proposal's nonce burns for it.
+		return refuseUnburned(fmt.Errorf("no signable proposal %q; assertion refused without burning any signable nonce (replayed, expired, queued, or unsolicited)", msg.RequestID))
 	}
-	if msg.RequestID != s.pending.requestID {
-		// a stale answer to some other request must not burn the live
-		// proposal's nonce; only an answer addressed to the pending
-		// request consumes it.
-		return refuseUnburned(fmt.Errorf("assertion for request %q does not match pending request %q; refused without burning the pending nonce", msg.RequestID, s.pending.requestID))
-	}
-	// addressed to the pending request: the nonce burns whatever happens
-	// next — approve, deny, or garbage (spec section 4).
-	p := s.pending
-	s.pending = nil
+	// addressed to a signable request: that proposal leaves the
+	// signable list now (its spot frees whatever the verdict)
+	// and its nonce burns whatever happens next — approve,
+	// deny, or garbage (spec section 4). other signable
+	// proposals stay, nonces intact.
+	s.removeSignable(p)
 	burn := func(status string, err error) (map[string]any, error) {
 		s.setOutcomeLocked(&proposalOutcome{
 			requestID: p.requestID, status: status, kind: p.kind, version: p.version(),

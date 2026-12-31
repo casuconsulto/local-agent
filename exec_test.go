@@ -538,7 +538,15 @@ func TestExecGrantExpiryJobSurvives(t *testing.T) {
 
 func execMessage(t *testing.T, rig *testRig, auth *testAuthenticator, signed *execGrant) signedMessage {
 	t.Helper()
-	p := rig.agent.approve.pending
+	var p *pendingProposal
+	for _, q := range rig.agent.approve.signables {
+		if q.kind == "exec" && q.exec.ID == signed.ID {
+			p = q
+		}
+	}
+	if p == nil {
+		p = rig.agent.approve.firstSignable()
+	}
 	if p == nil {
 		t.Fatal("execMessage with no pending proposal")
 	}
@@ -567,8 +575,9 @@ func TestExecProposalSignedApproval(t *testing.T) {
 		view["proposal"] == nil || view["canonical_bytes"] == "" || view["challenge_b64url"] == "" {
 		t.Fatalf("exec proposal view: %v", view)
 	}
-	// proposal alone exposes no job tools; one signable across
-	// kinds, others queue fifo without a nonce (phase 3.6).
+	// proposal alone exposes no job tools; rig pins
+	// max_signable=1, so other kinds queue fifo without a
+	// nonce (phase 3.6; multisignable tests raise the bound).
 	if names := rig.toolNames(t); len(names) != 15 || names["exec_start"] {
 		t.Fatalf("proposal exposed tools: %v", names)
 	}
@@ -594,7 +603,7 @@ func TestExecProposalSignedApproval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pending := rig.agent.approve.pending
+	pending := rig.agent.approve.firstSignable()
 	signed := cloneExecGrant(pending.exec)
 	msg := execMessage(t, rig, auth, signed)
 	result, err := rig.agent.processSignedMessage(msg, "relay")
@@ -699,7 +708,7 @@ func TestExecSignedScopeEditedRefuses(t *testing.T) {
 	}
 	// widen max_job_seconds after proposal: signature is over the
 	// edited bytes, but the pending comparison refuses it.
-	signed := cloneExecGrant(rig.agent.approve.pending.exec)
+	signed := cloneExecGrant(rig.agent.approve.firstSignable().exec)
 	signed.MaxJobSeconds = 14400
 	if _, err := rig.agent.processSignedMessage(execMessage(t, rig, auth, signed), "relay"); err == nil {
 		t.Fatal("edited exec scope accepted")

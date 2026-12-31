@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const version = "0.6.5-phase38-uncap"
+const version = "0.6.6-phase39-multisignable"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`

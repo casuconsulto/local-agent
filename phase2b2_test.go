@@ -62,7 +62,7 @@ func proposeUpdateOK(t *testing.T, rig *testRig, req updateRequest) map[string]a
 
 func clearPending(rig *testRig) {
 	rig.agent.approve.mu.Lock()
-	rig.agent.approve.pending = nil
+	rig.agent.approve.signables = nil
 	rig.agent.approve.mu.Unlock()
 	resetProposalRate(rig)
 }
@@ -74,7 +74,7 @@ func cloneUpdate(u *updateProposal) *updateProposal {
 
 func updateMessage(t *testing.T, rig *testRig, auth *testAuthenticator, signed *updateProposal) signedMessage {
 	t.Helper()
-	p := rig.agent.approve.pending
+	p := rig.agent.approve.firstSignable()
 	if p == nil {
 		t.Fatal("updateMessage with no pending proposal")
 	}
@@ -224,7 +224,7 @@ func TestUpdateProposalLifecycle(t *testing.T) {
 	if names := rig.toolNames(t); len(names) != 15 || !names["update_propose"] || names["file_delete"] {
 		t.Fatalf("tool list with update pending: %v", names)
 	}
-	// one signable across kinds: a grant proposal queues fifo
+	// rig pins max_signable=1: a grant proposal queues fifo
 	// behind the update, no nonce (phase 3.6).
 	resetProposalRate(rig)
 	queuedGrant, err := rig.agent.proposeGrant(grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "x"})
@@ -261,7 +261,7 @@ func TestSignedUpdateHappyPathAndReplay(t *testing.T) {
 
 	view := proposeUpdateOK(t, rig, validUpdateRequest())
 	requestID := view["request_id"].(string)
-	signed := cloneUpdate(rig.agent.approve.pending.update)
+	signed := cloneUpdate(rig.agent.approve.firstSignable().update)
 	msg := updateMessage(t, rig, auth, signed)
 	// wire round-trip as the relay would carry it
 	wire, _ := json.Marshal(msg)
@@ -308,7 +308,7 @@ func TestUpdateKindConfusion(t *testing.T) {
 
 	// signed update answering a grant proposal: refuses, no grant, no apply.
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 600, Reason: "grant pending"})
-	p := rig.agent.approve.pending
+	p := rig.agent.approve.firstSignable()
 	upd := &updateProposal{
 		Action: "update", Changelog: "x", CurrentVersion: testCurrentVersion,
 		ExeSHA256: strings.Repeat("b", 64), ZipSHA256: strings.Repeat("a", 64),
@@ -357,7 +357,7 @@ func TestUpdateKindConfusion(t *testing.T) {
 		t.Fatalf("pending update disturbed by refused kinds: %v", st)
 	}
 	// ambiguous message carrying both objects refuses and burns.
-	signed := cloneUpdate(rig.agent.approve.pending.update)
+	signed := cloneUpdate(rig.agent.approve.firstSignable().update)
 	msg := updateMessage(t, rig, auth, signed)
 	msg.Proposal = fakeGrant
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -404,7 +404,7 @@ func TestSignedUpdateTampered(t *testing.T) {
 	// validly signed, but not the pending object (hash swapped):
 	// updates do not narrow, any diff refuses.
 	proposeUpdateOK(t, rig, validUpdateRequest())
-	tampered := cloneUpdate(rig.agent.approve.pending.update)
+	tampered := cloneUpdate(rig.agent.approve.firstSignable().update)
 	tampered.ExeSHA256 = strings.Repeat("c", 64)
 	if _, err := rig.agent.processSignedMessage(updateMessage(t, rig, auth, tampered), "relay"); err == nil {
 		t.Fatal("tampered signed update accepted")
@@ -412,7 +412,7 @@ func TestSignedUpdateTampered(t *testing.T) {
 	// signature over the pending bytes, object edited after signing.
 	resetProposalRate(rig)
 	proposeUpdateOK(t, rig, validUpdateRequest())
-	signed := cloneUpdate(rig.agent.approve.pending.update)
+	signed := cloneUpdate(rig.agent.approve.firstSignable().update)
 	msg := updateMessage(t, rig, auth, signed)
 	msg.Update.Changelog = "edited after signing"
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -773,7 +773,7 @@ func TestRelayUpdateProposal(t *testing.T) {
 		_, restored := fake.proposals[requestID]
 		return restored
 	})
-	signed := cloneUpdate(rig.agent.approve.pending.update)
+	signed := cloneUpdate(rig.agent.approve.firstSignable().update)
 	fake.mu.Lock()
 	fake.responses[requestID] = updateMessage(t, rig, auth, signed)
 	fake.mu.Unlock()

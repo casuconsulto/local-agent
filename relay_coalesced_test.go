@@ -53,7 +53,7 @@ func TestCoalescedNoticeDropsPendingPromotesNext(t *testing.T) {
 	fake.mu.Unlock()
 
 	driveIntentCycles(t, rig, "duplicate dropped, next promoted", func() bool {
-		p := rig.agent.approve.pending
+		p := rig.agent.approve.firstSignable()
 		return p != nil && p.requestID == nextID
 	})
 	st := rig.agent.proposalStatus(dupID)
@@ -136,7 +136,7 @@ func TestCoalescedNoticeQueuedIntentCompletesCoalesced(t *testing.T) {
 		t.Fatal("duplicate tracker retained after coalesced completion")
 	}
 	// primary untouched: still signable, no grant issued, queue empty
-	if p := rig.agent.approve.pending; p == nil || p.requestID != primaryID {
+	if p := rig.agent.approve.firstSignable(); p == nil || p.requestID != primaryID {
 		t.Fatalf("primary pending after duplicate drop: %+v", p)
 	}
 	if len(rig.agent.approve.queue) != 0 {
@@ -175,7 +175,7 @@ func TestCoalescedNoticeResolutionsNeverIssueOrCoolDown(t *testing.T) {
 			if st := rig.agent.proposalStatus(dupID); st["status"] != "coalesced" {
 				t.Fatalf("resolution %s: duplicate status %v", resolution, st)
 			}
-			if p := rig.agent.approve.pending; p == nil || p.requestID != nextID {
+			if p := rig.agent.approve.firstSignable(); p == nil || p.requestID != nextID {
 				t.Fatalf("resolution %s: next not promoted: %+v", resolution, p)
 			}
 			if names := rig.toolNames(t); names["file_delete"] {
@@ -214,7 +214,7 @@ func TestCoalescedNoticeMalformedDropsNothing(t *testing.T) {
 		if rig.agent.processCoalescedNotice(notice, dupID) {
 			t.Fatalf("malformed notice dropped the proposal: %+v", notice)
 		}
-		if p := rig.agent.approve.pending; p == nil || p.requestID != dupID {
+		if p := rig.agent.approve.firstSignable(); p == nil || p.requestID != dupID {
 			t.Fatalf("malformed notice disturbed pending: %+v (%+v)", p, notice)
 		}
 	}
@@ -229,7 +229,7 @@ func TestCoalescedNoticeMalformedDropsNothing(t *testing.T) {
 	}, "req-unknown") {
 		t.Fatal("notice for unknown proposal reported a drop")
 	}
-	if p := rig.agent.approve.pending; p == nil || p.requestID != dupID {
+	if p := rig.agent.approve.firstSignable(); p == nil || p.requestID != dupID {
 		t.Fatalf("unknown notice disturbed pending: %+v", p)
 	}
 

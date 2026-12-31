@@ -69,7 +69,7 @@ func TestDenialCooldownLadder(t *testing.T) {
 	// a successful approval resets the ladder
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 1800, Reason: "yes this time"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
 		t.Fatalf("approval refused: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestRelayRepostHealsRestart(t *testing.T) {
 
 	// answer-preserving: a signed answer already at the relay survives
 	// the re-post in the same cycle that collects it.
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	fake.mu.Lock()
 	fake.responses[requestID] = approvalMessage(t, rig, auth, signed)
 	fake.mu.Unlock()

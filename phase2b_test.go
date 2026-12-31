@@ -70,11 +70,23 @@ func resetProposalRate(rig *testRig) {
 	rig.agent.approve.mu.Unlock()
 }
 
+// approvalMessage signs for the signable proposal carrying
+// signed's grant id (multisignable: not necessarily the
+// first), falling back to the first signable for tampered-id
+// cases.
 func approvalMessage(t *testing.T, rig *testRig, auth *testAuthenticator, signed *grant) signedMessage {
 	t.Helper()
-	p := rig.agent.approve.pending
+	var p *pendingProposal
+	for _, q := range rig.agent.approve.signables {
+		if q.kind == "grant" && q.grant.ID == signed.ID {
+			p = q
+		}
+	}
 	if p == nil {
-		t.Fatal("approvalMessage with no pending proposal")
+		p = rig.agent.approve.firstSignable()
+	}
+	if p == nil {
+		t.Fatal("approvalMessage with no signable proposal")
 	}
 	challenge := challengeFor(signed.canonicalBytes(), p.nonce, rig.agent.cfg.NodeName)
 	a := auth.assertion(t, challenge)
@@ -83,9 +95,18 @@ func approvalMessage(t *testing.T, rig *testRig, auth *testAuthenticator, signed
 
 func denialMessage(t *testing.T, rig *testRig, auth *testAuthenticator, text string) signedMessage {
 	t.Helper()
-	p := rig.agent.approve.pending
+	p := rig.agent.approve.firstSignable()
 	if p == nil {
-		t.Fatal("denialMessage with no pending proposal")
+		t.Fatal("denialMessage with no signable proposal")
+	}
+	return denialMessageFor(t, rig, auth, p.requestID, text)
+}
+
+func denialMessageFor(t *testing.T, rig *testRig, auth *testAuthenticator, requestID, text string) signedMessage {
+	t.Helper()
+	p := rig.agent.approve.signableByID(requestID)
+	if p == nil {
+		t.Fatalf("denialMessageFor with no signable proposal %q", requestID)
 	}
 	challenge := challengeFor(denialCanonicalBytes(p.requestID, rig.agent.cfg.NodeName, text), p.nonce, rig.agent.cfg.NodeName)
 	a := auth.assertion(t, challenge)
@@ -209,7 +230,7 @@ func TestPhoneApprovalHappyPath(t *testing.T) {
 	writeFile(t, victim, "junk")
 
 	view := propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{scratch}, TTLSeconds: 600, Reason: "clean scratch"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	msg := approvalMessage(t, rig, auth, signed)
 	// wire round-trip: the message as the relay would carry it
 	wire, _ := json.Marshal(msg)
@@ -276,7 +297,7 @@ func TestApprovalTamperRefusals(t *testing.T) {
 	for name, mutate := range cases {
 		resetProposalRate(rig)
 		propose(t, rig, grantRequest{Verbs: []string{"U", "D"}, Paths: []string{sub}, TTLSeconds: 600, Reason: "tamper test"})
-		signed := cloneGrant(rig.agent.approve.pending.grant)
+		signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 		mutate(signed)
 		msg := approvalMessage(t, rig, auth, signed)
 		if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -293,7 +314,7 @@ func TestApprovalTamperRefusals(t *testing.T) {
 	// the envelope. canonical bytes change, challenge mismatches.
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{sub}, TTLSeconds: 600, Reason: "edit after sign"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	msg := approvalMessage(t, rig, auth, signed)
 	msg.Proposal.Reason = "edited after signing"
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -302,8 +323,8 @@ func TestApprovalTamperRefusals(t *testing.T) {
 	// node tamper: signature over a challenge derived for another node
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{sub}, TTLSeconds: 600, Reason: "node test"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
-	p := rig.agent.approve.pending
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
+	p := rig.agent.approve.firstSignable()
 	challenge := challengeFor(signed.canonicalBytes(), p.nonce, "some-other-node")
 	a := auth.assertion(t, challenge)
 	msg = signedMessage{Kind: "approval", RequestID: p.requestID, Proposal: signed, Assertion: &a}
@@ -314,7 +335,7 @@ func TestApprovalTamperRefusals(t *testing.T) {
 	// for the same request is worthless
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{sub}, TTLSeconds: 600, Reason: "garbage test"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
 	real := approvalMessage(t, rig, auth, signed)
 	garbage := real
 	junk := assertion{CredentialID: b64urlEncode(auth.credID), AuthenticatorData: "AAAA", ClientDataJSON: "AAAA", Signature: "AAAA"}
@@ -386,8 +407,8 @@ func TestUnenrolledRevokedWrongOriginMissingUV(t *testing.T) {
 		t.Helper()
 		resetProposalRate(rig)
 		propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 600, Reason: name})
-		signed := cloneGrant(rig.agent.approve.pending.grant)
-		msg := build(signed, rig.agent.approve.pending)
+		signed := cloneGrant(rig.agent.approve.firstSignable().grant)
+		msg := build(signed, rig.agent.approve.firstSignable())
 		if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
 			t.Fatalf("%s approved", name)
 		}
@@ -408,7 +429,7 @@ func TestUnenrolledRevokedWrongOriginMissingUV(t *testing.T) {
 	// expired proposal refuses even with a valid signature
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 1800, Reason: "expiry"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	msg := approvalMessage(t, rig, auth, signed)
 	base := time.Now()
 	rig.agent.approve.now = func() time.Time { return base.Add(proposalExpiry + time.Minute) }
@@ -437,7 +458,7 @@ func TestNarrowing(t *testing.T) {
 
 	// propose UD on root for 30m; oz narrows to D + file_delete on sub, 10m
 	propose(t, rig, grantRequest{Verbs: []string{"U", "D"}, Paths: []string{rig.root}, TTLSeconds: 1800, Reason: "narrow me"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	signed.Verbs = []string{"D"}
 	signed.Paths = []string{sub}
 	signed.Tools = []string{"file_delete"}
@@ -462,7 +483,7 @@ func TestNarrowing(t *testing.T) {
 	// non-subset: pending path is sub, signed path is the parent root
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{sub}, TTLSeconds: 600, Reason: "subset test"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
 	signed.Paths = []string{rig.root}
 	msg = approvalMessage(t, rig, auth, signed)
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -471,7 +492,7 @@ func TestNarrowing(t *testing.T) {
 	// dropping tool narrowing is widening
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Tools: []string{"file_delete"}, TTLSeconds: 600, Reason: "tool narrowing"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
 	signed.Tools = []string{}
 	msg = approvalMessage(t, rig, auth, signed)
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -483,7 +504,7 @@ func TestNarrowing(t *testing.T) {
 	os.MkdirAll(sshDir, 0o755)
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, TTLSeconds: 600, Reason: "caps bind"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
 	signed.Paths = []string{sshDir}
 	msg = approvalMessage(t, rig, auth, signed)
 	if _, err := rig.agent.processSignedMessage(msg, "relay"); err == nil {
@@ -587,7 +608,7 @@ func TestEnrollmentCeremony(t *testing.T) {
 		t.Fatalf("enrollment status: %+v", st)
 	}
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "too soon"})
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err == nil {
 		t.Fatal("unconfirmed key approved a grant")
 	}
@@ -597,7 +618,7 @@ func TestEnrollmentCeremony(t *testing.T) {
 	// now it approves
 	resetProposalRate(rig)
 	propose(t, rig, grantRequest{Verbs: []string{"D"}, Paths: []string{rig.root}, Reason: "now ok"})
-	signed = cloneGrant(rig.agent.approve.pending.grant)
+	signed = cloneGrant(rig.agent.approve.firstSignable().grant)
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "relay"); err != nil {
 		t.Fatalf("confirmed key approval refused: %v", err)
 	}
@@ -833,7 +854,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	if requestID != view["request_id"] {
 		t.Fatalf("relay proposal id %s != %v", requestID, view["request_id"])
 	}
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	fake.mu.Lock()
 	fake.responses[requestID] = approvalMessage(t, rig, auth, signed)
 	fake.mu.Unlock()
@@ -893,7 +914,7 @@ func TestRelayUnreachableFailsClosed(t *testing.T) {
 		return hasAuditEvent(auditEvents(t, rig), "relay_error")
 	})
 	// local submission path still approves (paste fallback)
-	signed := cloneGrant(rig.agent.approve.pending.grant)
+	signed := cloneGrant(rig.agent.approve.firstSignable().grant)
 	if _, err := rig.agent.processSignedMessage(approvalMessage(t, rig, auth, signed), "admin"); err != nil {
 		t.Fatalf("local approval with relay down refused: %v", err)
 	}

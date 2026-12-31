@@ -46,6 +46,7 @@ func newTestRig(t *testing.T) *testRig {
 	cfg.applyDefaults()
 	cfg.Settings.MaxLiveSSH = 1     // cap mechanics tests; production default 64
 	cfg.Settings.QueueMaxQueued = 8 // queue-full mechanics tests; production default 64
+	cfg.Settings.MaxSignable = 1    // queue/promotion mechanics tests; production default 64 (multisignable tests raise it)
 	cfg.AuditPath = filepath.Join(configDir, "audit.jsonl")
 	policy, err := newPathPolicy(cfg)
 	if err != nil {

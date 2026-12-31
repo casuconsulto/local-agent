@@ -47,18 +47,22 @@ import (
 //
 //	POST   {base}/local-agent/relay/v1/proposals
 //	       body: proposal view (kind grant|update|exec|ssh, request_id,
-//	       queue state embedded (phase 3.6): queue:{max_live_ssh,
+//	       queue state embedded (phase 3.6; multisignable phase 39):
+//	       queue:{max_live_ssh, max_signable,
 //	       live_ssh_grants:[{id, purpose, fingerprint, expires_at,
-//	       user}], signable:{request_id, kind, purpose, expires_at}
-//	       |null, queued:[{request_id, kind, purpose, position,
+//	       user}], signables:[{request_id, kind, purpose,
+//	       expires_at}], signable:{request_id, kind, purpose,
+//	       expires_at}|null (first signable, compat), queued:[{request_id, kind, purpose, position,
 //	       blocked_reason, blocked_by:{request_id, kind, purpose,
 //	       expires_at}, expires_at, fingerprint}],
 //	       cap_override|null} — the relay also serves this state
 //	       at GET /page/queue/<node_id> for the approve page queue
-//	       view. when no proposal is signable but the queue head
-//	       is blocked (blocked-on-cap / denial-cooldown /
-//	       ssh-unavailable), the agent posts the blocked head
-//	       instead: status "blocked", signable false, blocked_
+//	       view. the agent posts EVERY signable proposal (up to
+//	       settings.max_signable, default 64; each its own
+//	       request_id mailbox, nonce, challenge, expiry) and,
+//	       when the queue head is blocked (blocked-on-cap /
+//	       denial-cooldown / ssh-unavailable) beside them, the
+//	       blocked head too: status "blocked", signable false, blocked_
 //	       reason, position, provisional proposal object, queue
 //	       state, approver_credential_ids, expires_at = queue
 //	       expiry, and NO nonce/challenge/canonical_bytes (not
@@ -100,8 +104,9 @@ import (
 //	       web push on proposal is the relay's slice.
 //	       2xx = stored. relay must expire the entry at expires_at
 //	       (plus a small grace) and serve it to the approval page by
-//	       request_id. the agent re-POSTs the pending proposal (and any
-//	       open enrollment) on EVERY poll cycle (phase 2b.1): the relay
+//	       request_id. the agent re-POSTs every signable proposal, the
+//	       blocked head if any, and any open enrollment on
+//	       EVERY poll cycle (phase 2b.1): the relay
 //	       store is in-memory, so a relay restart mid-proposal used to
 //	       strand the request until expiry; re-posting heals it within
 //	       one cycle. relay-side the re-post must be idempotent and
@@ -129,7 +134,7 @@ import (
 //	       one: no grant issues from it, no denial cooldown
 //	       starts from it, whatever resolution names (approved
 //	       / denied / expired / still pending on the primary).
-//	       the agent drops the duplicate pending/queued slot,
+//	       the agent drops the duplicate signable/queued slot,
 //	       audits it plainly, completes any linked intent as
 //	       coalesced, and promotes the next queued proposal.
 //	       narrowing only, so an untrusted relay forging one
@@ -173,11 +178,12 @@ import (
 //	       {public_key, cwd, reason, ttl_seconds} exactly and
 //	       claim/complete identically through proposeSSH.
 //	       (a bare json array of the same objects is also accepted).
-//	       FIFO by created_at. the agent claims at most one intent
-//	       per cycle, into the proposal queue (phase 3.6: 1
-//	       signable + queued fifo across kinds,
-//	       queue_max_queued default 64) even while a proposal
-//	       is signable; only a full queue, denial
+//	       FIFO by created_at. the agent claims multiple intents
+//	       per cycle (bounded, fifo; phase 39), each into the
+//	       signable list or the proposal queue (up to
+//	       settings.max_signable signable, default 64, +
+//	       queue_max_queued queued, default 64) even while
+//	       other proposals are signable; only a full queue, denial
 //	       cooldown, or rate limit leaves intents at the api.
 //	       claim body gains status (pending|queued|blocked),
 //	       queue_position, blocked_reason; proposal_expires_at
@@ -187,7 +193,7 @@ import (
 //	       relay does not poison the error state.
 //	POST   {base}/local-agent/relay/v1/intents/{intent_id}/claim
 //	       body: {request_id, approval_url, proposal_expires_at}.
-//	       sent after the intent became the pending exec proposal
+//	       sent after the intent became a signable-or-queued proposal
 //	       through the exact proposeExec gate/caps/canonical/nonce
 //	       path. relay-side claim must be idempotent for the same
 //	       intent_id + request_id: the agent retries the identical
@@ -390,22 +396,23 @@ func (a *agent) pollRelayOnce() {
 	a.relay.cycle()
 }
 
-// relayNeedsPolling reports whether a proposal is pending or an
-// enrollment ceremony is open. this is the fast poller's condition;
-// the ambient intent loop runs regardless (startAmbient).
+// relayNeedsPolling reports whether any proposal is signable,
+// a queue head is blocked, or an enrollment ceremony is open.
+// this is the fast poller's condition; the ambient intent
+// loop runs regardless (startAmbient).
 func (a *agent) relayNeedsPolling() bool {
 	s := a.approve
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	a.promoteQueueLocked(now)
-	if s.pending != nil && now.Before(s.pending.expiresAt) {
+	if len(s.signables) > 0 {
 		return true
 	}
 	if len(s.queue) > 0 {
-		// blocked head: cap_override / signed cancel answers
-		// land in its response mailbox; poll fast so oz's
-		// override admits promptly.
+		// blocked/queued head: cap_override / signed cancel /
+		// coalesced answers land in response mailboxes; poll
+		// fast so oz's override admits promptly.
 		return true
 	}
 	if s.enrollment != nil && s.enrollment.state == "open" && now.Before(s.enrollment.expiresAt) {
@@ -414,11 +421,20 @@ func (a *agent) relayNeedsPolling() bool {
 	return false
 }
 
+// relayProposalWork is one proposal mailbox this cycle must
+// (re-)post and poll: every signable proposal, plus the
+// blocked queue head when one is held by cap reservation /
+// cooldown / ssh availability.
+type relayProposalWork struct {
+	id      string
+	payload map[string]any
+	blocked bool
+}
+
 type relayWork struct {
-	proposalPayload map[string]any
-	proposalID      string
+	proposals []relayProposalWork
 	// queuedResponseIDs are the queued proposals behind the
-	// signable/blocked-head one: their response mailboxes are
+	// signable/blocked-head ones: their response mailboxes are
 	// polled for coalesced notices only (see contract above),
 	// so a duplicate queued behind its primary drops promptly
 	// instead of occupying its slot until promotion.
@@ -429,10 +445,11 @@ type relayWork struct {
 
 // snapshotRelayWork captures what this cycle must (re-)post and poll.
 // payloads are rebuilt every cycle on purpose (phase 2b.1): re-posting
-// the pending proposal / open enrollment each cycle is what heals a
-// relay restart that dropped its in-memory mailbox mid-flight. the
-// payload is a few hundred bytes every poll interval, only while
-// something is pending — cheaper than a stranded proposal.
+// every signable proposal / the blocked head / open enrollment each
+// cycle is what heals a relay restart that dropped its in-memory
+// mailbox mid-flight. each payload is a few hundred bytes every poll
+// interval, only while something is signable/blocked — cheaper than
+// a stranded proposal.
 func (a *agent) snapshotRelayWork() relayWork {
 	s := a.approve
 	s.mu.Lock()
@@ -440,20 +457,31 @@ func (a *agent) snapshotRelayWork() relayWork {
 	now := s.now()
 	a.promoteQueueLocked(now)
 	var w relayWork
-	if s.pending != nil {
-		w.proposalID = s.pending.requestID
-		w.proposalPayload = a.proposalViewLocked(s.pending)
-	} else if len(s.queue) > 0 {
-		// blocked head payload: queue state for the page queue
-		// view (relay also serves it at GET /page/queue/<node>),
-		// and the response mailbox oz's cap_override answer
-		// returns through. no nonce: not signable.
-		head := s.queue[0]
-		w.proposalID = head.requestID
-		w.proposalPayload = a.blockedProposalPayloadLocked(head, now)
+	posted := map[string]bool{}
+	for _, p := range s.signables {
+		w.proposals = append(w.proposals, relayProposalWork{
+			id: p.requestID, payload: a.proposalViewLocked(p),
+		})
+		posted[p.requestID] = true
+	}
+	if len(s.queue) > 0 {
+		if reason, _ := a.blockedForLocked(0, now); reason == blockedOnCap ||
+			reason == blockedOnCooldown || reason == blockedSSHUnavail {
+			// blocked head payload, beside any signable
+			// proposals: queue state for the page queue view
+			// (relay also serves it at GET /page/queue/<node>),
+			// and the response mailbox oz's cap_override
+			// answer returns through. no nonce: not signable.
+			head := s.queue[0]
+			w.proposals = append(w.proposals, relayProposalWork{
+				id: head.requestID, payload: a.blockedProposalPayloadLocked(head, now),
+				blocked: true,
+			})
+			posted[head.requestID] = true
+		}
 	}
 	for _, p := range s.queue {
-		if p.requestID != w.proposalID {
+		if !posted[p.requestID] {
 			w.queuedResponseIDs = append(w.queuedResponseIDs, p.requestID)
 		}
 	}
@@ -524,6 +552,56 @@ func (r *relayClient) doLimit(method, path string, body any, limit int64) (int, 
 	return resp.StatusCode, data, nil
 }
 
+// postPollProposal re-posts one signable/blocked-head
+// payload and polls its response mailbox once.
+func (r *relayClient) postPollProposal(pw relayProposalWork, note func(error)) {
+	a := r.agent
+	// re-post every cycle: idempotent, answer-preserving relay-side;
+	// heals a relay restart that dropped the mailbox (phase 2b.1).
+	status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", pw.payload)
+	if err != nil {
+		note(fmt.Errorf("post proposal %s: %w", pw.id, err))
+	} else if status/100 != 2 {
+		note(fmt.Errorf("post proposal %s: relay http %d", pw.id, status))
+	}
+	path := relayPathPrefix + "/proposals/" + url.PathEscape(pw.id) + "/response"
+	status, data, err := r.do(http.MethodGet, path, nil)
+	switch {
+	case err != nil:
+		note(fmt.Errorf("get proposal response %s: %w", pw.id, err))
+	case status == http.StatusNotFound:
+		// no answer yet; the normal case
+	case status/100 != 2:
+		note(fmt.Errorf("get proposal response %s: relay http %d", pw.id, status))
+	default:
+		// an unsigned coalesced notice is not a signed
+		// answer: peek at kind first so it can never reach
+		// processSignedMessage (where it would refuse as an
+		// unknown kind and strand the duplicate proposal).
+		var probe struct {
+			Kind string `json:"kind"`
+		}
+		var msg signedMessage
+		if json.Unmarshal(data, &probe) == nil && probe.Kind == "coalesced" {
+			a.handleCoalescedData(data, pw.id)
+		} else if err := json.Unmarshal(data, &msg); err != nil {
+			a.audit.append(auditEntry{
+				Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
+				Reason: "relay proposal response is not a signed message: " + err.Error(),
+				Args:   map[string]any{"source": "relay", "request_id": pw.id},
+			})
+		} else {
+			if msg.RequestID == "" {
+				msg.RequestID = pw.id
+			}
+			// verification inside; refusal is a normal outcome
+			// here, already audited by processSignedMessage.
+			a.processSignedMessage(msg, "relay")
+		}
+		r.do(http.MethodDelete, path, nil) // ack, best effort
+	}
+}
+
 func (r *relayClient) cycle() {
 	if !r.cycleMu.TryLock() {
 		return
@@ -542,58 +620,37 @@ func (r *relayClient) cycle() {
 		}
 	}
 
-	if work.proposalPayload != nil {
-		// re-post every cycle: idempotent, answer-preserving relay-side;
-		// heals a relay restart that dropped the mailbox (phase 2b.1).
-		status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", work.proposalPayload)
-		if err != nil {
-			note(fmt.Errorf("post proposal: %w", err))
-		} else if status/100 != 2 {
-			note(fmt.Errorf("post proposal: relay http %d", status))
-		}
-	}
-	if work.proposalID != "" {
-		path := relayPathPrefix + "/proposals/" + url.PathEscape(work.proposalID) + "/response"
-		status, data, err := r.do(http.MethodGet, path, nil)
-		switch {
-		case err != nil:
-			note(fmt.Errorf("get proposal response: %w", err))
-		case status == http.StatusNotFound:
-			// no answer yet; the normal case
-		case status/100 != 2:
-			note(fmt.Errorf("get proposal response: relay http %d", status))
-		default:
-			// an unsigned coalesced notice is not a signed
-			// answer: peek at kind first so it can never reach
-			// processSignedMessage (where it would refuse as an
-			// unknown kind and strand the duplicate proposal).
-			var probe struct {
-				Kind string `json:"kind"`
+	// post + poll EVERY signable proposal and the blocked
+	// head. an answer resolving one frees its spot and
+	// promotes fifo; re-snapshot and post/poll newly promoted
+	// proposals in the same cycle, so a freed spot's next
+	// card reaches the page without waiting a poll interval.
+	// each pass processes at least one unseen request_id and
+	// ids are bounded by signable+queued, so this terminates.
+	seen := map[string]bool{}
+	for pass := 0; ; pass++ {
+		var fresh []relayProposalWork
+		for _, pw := range work.proposals {
+			if !seen[pw.id] {
+				seen[pw.id] = true
+				fresh = append(fresh, pw)
 			}
-			var msg signedMessage
-			if json.Unmarshal(data, &probe) == nil && probe.Kind == "coalesced" {
-				a.handleCoalescedData(data, work.proposalID)
-			} else if err := json.Unmarshal(data, &msg); err != nil {
-				a.audit.append(auditEntry{
-					Event: "approval_refused", Caller: "phone-unverified", Result: "refused",
-					Reason: "relay proposal response is not a signed message: " + err.Error(),
-					Args:   map[string]any{"source": "relay", "request_id": work.proposalID},
-				})
-			} else {
-				if msg.RequestID == "" {
-					msg.RequestID = work.proposalID
-				}
-				// verification inside; refusal is a normal outcome
-				// here, already audited by processSignedMessage.
-				a.processSignedMessage(msg, "relay")
-			}
-			r.do(http.MethodDelete, path, nil) // ack, best effort
 		}
+		if len(fresh) == 0 || pass > 1024 {
+			break
+		}
+		for _, pw := range fresh {
+			r.postPollProposal(pw, note)
+		}
+		if pass == 0 {
+			// queued duplicates: poll their mailboxes for
+			// coalesced notices only. runs after the main
+			// mailboxes so a drop there promoting a queued
+			// duplicate is still caught this cycle.
+			r.pollQueuedCoalesced(work.queuedResponseIDs, note)
+		}
+		work = a.snapshotRelayWork()
 	}
-	// queued duplicates: poll their mailboxes for coalesced
-	// notices only. runs after the main mailbox so a drop there
-	// promoting a queued duplicate is still caught this cycle.
-	r.pollQueuedCoalesced(work.queuedResponseIDs, note)
 	if work.enrollmentPayload != nil {
 		// re-post every cycle, same healing contract as proposals.
 		status, _, err := r.do(http.MethodPost, relayPathPrefix+"/enrollments", work.enrollmentPayload)
@@ -666,7 +723,7 @@ func (r *relayClient) cycle() {
 	}
 	// api intents last: signed answers and revocations collected
 	// above resolve tracked intents in this same cycle, and a fresh
-	// pickup then sees the true pending slot.
+	// pickup then sees the true signable list.
 	r.processIntents(note)
 	r.noteError(firstErr)
 }
@@ -751,7 +808,9 @@ func capNoticeText(s string, max int) string {
 }
 
 // processCoalescedNotice drops the duplicate proposal named by
-// an unsigned relay notice from its pending/queued slot,
+// an unsigned relay notice from its signable/queued slot
+// (any signable proposal, not just the first; other signable
+// proposals keep their spots),
 // records a coalesced outcome (which completes any linked
 // intent as coalesced on this cycle's intent pass), audits it
 // plainly, and promotes the next queued proposal. returns true
@@ -801,9 +860,9 @@ func (a *agent) processCoalescedNotice(notice coalescedNotice, mailboxID string)
 	var dropped *pendingProposal
 	wasSignable := false
 	queuePosition := 0
-	if s.pending != nil && s.pending.requestID == mailboxID {
-		dropped, wasSignable = s.pending, true
-		s.pending = nil
+	if p := s.signableByID(mailboxID); p != nil {
+		dropped, wasSignable = p, true
+		s.removeSignable(p)
 	} else {
 		for i, p := range s.queue {
 			if p.requestID == mailboxID {
@@ -862,7 +921,7 @@ func (a *agent) processCoalescedNotice(notice coalescedNotice, mailboxID string)
 //
 // exec proposals originate at the api as intents; this agent pulls
 // them. the trust shape is unchanged: an intent is only a request
-// to propose. it becomes the single pending proposal through the
+// to propose. it becomes a signable-or-queued proposal through the
 // exact proposeExec gate/caps/canonical/nonce path, and only oz's
 // passkey signature over that allowlist issues anything. the relay
 // key authenticates pickup/claim/complete; it cannot approve.
@@ -1252,9 +1311,12 @@ func validIntentID(id string) bool {
 
 // processIntents is the pickup half of a relay cycle: retry
 // tracked claim/completions, then (at most once per intent
-// interval) read the queue and claim the FIFO head if the pending
-// slot is free. while a proposal is pending the queue is left
-// untouched — no validation, no refusals, no reordering.
+// interval) read the queue and claim multiple intents fifo
+// (bounded per cycle), each into the signable list or the
+// proposal queue. other signable proposals do not stop
+// claiming; a full queue, denial cooldown, or the proposal
+// rate limit defers the fifo head (and everything behind it)
+// to a later cycle.
 func (r *relayClient) processIntents(note func(error)) {
 	r.retryTrackedIntents(note)
 
@@ -1287,6 +1349,7 @@ func (r *relayClient) processIntents(note func(error)) {
 	seen := map[string]bool{}
 	scannedAll := true
 	terminal := 0 // bounded terminal completions per cycle
+	claimed := 0  // bounded claims per cycle; fifo continues next cycle
 	for _, intent := range intents {
 		if terminal >= 16 {
 			scannedAll = false
@@ -1311,7 +1374,7 @@ func (r *relayClient) processIntents(note func(error)) {
 			continue
 		case "claimed":
 			// claimed but unknown here: this process holds no
-			// pending proposal for it (restart lost it, proposals
+			// signable/queued proposal for it (restart lost it, proposals
 			// are memory-only). complete refused so the api does
 			// not dangle; a fresh intent can re-propose.
 			t := r.trackIntent(intent.IntentID)
@@ -1432,7 +1495,7 @@ func (r *relayClient) processIntents(note func(error)) {
 		if err != nil {
 			var attempt *proposalAttemptError
 			if errors.As(err, &attempt) && attempt.transient {
-				// pending slot raced, cooldown, rate limit,
+				// queue full raced, cooldown, rate limit,
 				// approvers/audit trouble: leave queued, audit
 				// once per reason, stop at the FIFO head.
 				t := r.trackIntent(intent.IntentID)
@@ -1481,22 +1544,27 @@ func (r *relayClient) processIntents(note func(error)) {
 		t.runPresent = runPresent
 		t.deferredReason = ""
 		t.claimPending = true
-		// post the proposal payload now so the approval_url the
-		// claim announces already resolves at the relay; the fast
-		// poller re-posts every cycle if this one fails.
-		if work := r.agent.snapshotRelayWork(); work.proposalPayload != nil {
-			status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", work.proposalPayload)
+		// post every signable/blocked payload now so the
+		// approval_url the claim announces already resolves at
+		// the relay; the fast poller re-posts every cycle if
+		// one fails.
+		for _, pw := range r.agent.snapshotRelayWork().proposals {
+			status, _, err := r.do(http.MethodPost, relayPathPrefix+"/proposals", pw.payload)
 			if err != nil {
-				note(fmt.Errorf("post proposal: %w", err))
+				note(fmt.Errorf("post proposal %s: %w", pw.id, err))
 			} else if status/100 != 2 {
-				note(fmt.Errorf("post proposal: relay http %d", status))
+				note(fmt.Errorf("post proposal %s: relay http %d", pw.id, status))
 			}
 		}
 		r.attemptIntentClaim(t, note)
-		// one claim per cycle; the next intent claims into the
-		// queue on a later cycle.
-		scannedAll = false
-		goto prune
+		// claim multiple intents per cycle, fifo: keep going
+		// while the queue/gate allows; the bound only caps
+		// work per cycle, the rest claim next cycle.
+		claimed++
+		if claimed >= 16 {
+			scannedAll = false
+			goto prune
+		}
 	}
 prune:
 	if scannedAll {
@@ -1538,8 +1606,9 @@ func (r *relayClient) syncSettings() {
 	a.cfg.Settings = body.Settings
 	a.audit.append(auditEntry{
 		Event: "settings_applied", Caller: "infra-panel", Result: "ok",
-		Reason: fmt.Sprintf("persistent settings applied: max_live_ssh %d", body.Settings.MaxLiveSSH),
-		Args:   map[string]any{"settings": body.Settings},
+		Reason: fmt.Sprintf("persistent settings applied: max_live_ssh %d, max_signable %d, queue_max_queued %d",
+			body.Settings.MaxLiveSSH, body.Settings.MaxSignable, body.Settings.QueueMaxQueued),
+		Args: map[string]any{"settings": body.Settings},
 	})
 	a.promoteQueue()
 }
