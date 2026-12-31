@@ -46,6 +46,8 @@ func main() {
 		err = cmdApprove(os.Args[2:])
 	case "ssh-sync":
 		err = cmdSSHSync(os.Args[2:])
+	case "vault-prompt":
+		err = cmdVaultPrompt(os.Args[2:])
 	case "update-helper":
 		err = cmdUpdateHelper(os.Args[2:])
 	case "version", "--version", "-version":
@@ -93,6 +95,7 @@ usage:
   local-agent approve notify-revoke [--config path]
   local-agent audit verify [--config path] [--file path]
   local-agent version
+  local-agent vault-prompt [--once] [--console] [--port n]  (oz-session fill window helper)
   local-agent ssh-sync --source <managed> --dest <trusted>  (internal: SYSTEM sync service)
   local-agent update-helper --pending <path>   (internal: spawned by a signed self-update)
 
@@ -152,6 +155,16 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("admin channel: %w (fail closed: not serving)", err)
 	}
 	defer admin.close()
+	// vault fill prompt claim channel (phase 4): loopback only,
+	// helper in oz's session claims verified prompts. failure
+	// degrades vault fill by name, never R/grants.
+	if err := startVaultPromptChannel(a); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: vault prompt channel unavailable (%v); vault fill prompts will queue unclaimed\n", err)
+		audit.append(auditEntry{
+			Event: "vault_prompt_channel_failed", Caller: "local-agent", Result: "error",
+			Reason: err.Error(),
+		})
+	}
 	srv := newServer(a).httpServer()
 	ln, err := listenLoopback(cfg.Port)
 	if err != nil {
@@ -540,6 +553,7 @@ func cmdConfig(args []string) error {
 	sshManagedDir := fs.String("ssh-managed-dir", "", "managed authorized_keys dir (default <config dir>/ssh)")
 	sshTrustedFile := fs.String("ssh-trusted-file", "", "sshd-trusted authorized_keys written by SYSTEM sync service")
 	sshSSHDPath := fs.String("ssh-sshd-path", "", "sshd binary path for the ssh availability check")
+	vaultIdentity := fs.String("vault-identity-pubkey", "", "pinned vault identity spki b64 for vault fill prompts (installer-recorded)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -572,6 +586,10 @@ func cmdConfig(args []string) error {
 		cfg.SSHDPath = *sshSSHDPath
 		changed = true
 	}
+	if *vaultIdentity != "" && cfg.VaultIdentityPubkeyB64 != *vaultIdentity {
+		cfg.VaultIdentityPubkeyB64 = *vaultIdentity
+		changed = true
+	}
 	generatedRelayKey := ""
 	if cfg.RelayKey == "" {
 		key, err := newRelayKey()
@@ -594,6 +612,9 @@ func cmdConfig(args []string) error {
 		fmt.Println("config already current; nothing changed")
 	}
 	fmt.Printf("relay base url: %s\n", cfg.RelayBaseURL)
+	if cfg.VaultIdentityPubkeyB64 != "" {
+		fmt.Println("vault fill prompt: identity pinned")
+	}
 	if cfg.SSHUser != "" {
 		fmt.Printf("ssh user: %s (managed authorized_keys: %s)\n", cfg.SSHUser, filepath.Join(cfg.SSHManagedDir, "authorized_keys"))
 	}

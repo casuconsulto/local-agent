@@ -74,6 +74,14 @@ type config struct {
 	// Settings: persistent operator settings (oz dec 24, infra
 	// panel centralized). zero = defaults in applyDefaults.
 	Settings agentSettings `json:"settings,omitempty"`
+	// Vault fill prompt (phase 4, oz Dec 31 2026): pinned vault
+	// identity public key (spki b64) manifests must match;
+	// empty = prompts refuse. VaultBaseURL is where sealed
+	// ciphertext is posted. VaultPromptPort is the loopback
+	// service<->helper claim channel (0 = port+2).
+	VaultIdentityPubkeyB64 string `json:"vault_identity_pubkey_spki_b64,omitempty"`
+	VaultBaseURL           string `json:"vault_base_url,omitempty"`
+	VaultPromptPort        int    `json:"vault_prompt_port,omitempty"`
 
 	// resolved at load time, not serialized
 	configPath string
@@ -191,6 +199,12 @@ func (c *config) applyDefaults() {
 	if c.RelayIntentPollSeconds == 0 {
 		c.RelayIntentPollSeconds = 15
 	}
+	if c.VaultBaseURL == "" {
+		c.VaultBaseURL = "https://vault.casuconsulto.click"
+	}
+	if c.VaultPromptPort == 0 {
+		c.VaultPromptPort = c.Port + 2
+	}
 	if c.SSHManagedDir == "" && c.configDir != "" {
 		c.SSHManagedDir = filepath.Join(c.configDir, "ssh")
 	}
@@ -241,6 +255,13 @@ func (c *config) validate() error {
 	}
 	if c.RelayIntentPollSeconds < 1 || c.RelayIntentPollSeconds > 3600 {
 		return errors.New("relay_intent_poll_seconds out of range (1..3600)")
+	}
+	if err := validateRelayBaseURL(c.VaultBaseURL); err != nil {
+		return fmt.Errorf("vault_base_url: %w", err)
+	}
+	if c.VaultPromptPort < 1 || c.VaultPromptPort > 65535 ||
+		c.VaultPromptPort == c.Port || c.VaultPromptPort == c.AdminPort {
+		return errors.New("vault_prompt_port must be a valid port distinct from port/admin_port")
 	}
 	if c.SSHUser != "" && !validSSHUser(c.SSHUser) {
 		return fmt.Errorf("ssh_user %q is not a valid login name", c.SSHUser)

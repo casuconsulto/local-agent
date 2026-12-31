@@ -1585,6 +1585,78 @@ segment (software authenticator, temp managed file). owed:
 approve-page ssh card + casu-mcp intent route (parallel slices),
 Lenovo elevated installer run, live connect/revoke/expiry drill.
 
+### vault fill prompt — agent-owned local input (phase 4, oz ruling Dec 31, 2026)
+
+provenance: oz, 2026-12-31: "filling in data generally is not
+dangerous. exfiltrating is" (seed
+`~/workspace/research-queue/items/credential-broker-steal.md`);
+prompt ownership chosen same day: agent-owned prompt, casu-deck
+only notifies. the in-chat vault widget fill keeps dying before
+reaching vault; this is the local fill surface, browser fill link
+stays phone fallback. ingestion of oz's own data is not the
+attack surface; every control below binds where the data goes.
+
+shape: a vault secret request (vault spec: signed manifest,
+client-side encryption, ciphertext-only store) is delivered to
+the agent as a prompt over the existing outbound relay poll (the
+device check-in channel until unified-auth slice 3 lands; same
+trust posture — relay is untrusted plumbing). prompt payload:
+`{prompt_id, node_id, nonce, manifest_envelope:{manifest,
+signature_b64, identity_pubkey_spki_b64}, fill_token}`. the
+vault-signed manifest binds recipient public key, recipient,
+purpose, declared fields, scope, suite, fill endpoint, and
+expiry; the nonce + prompt_id bind this delivery, and the
+one-time fill token is consumed by vault on fill. the agent
+verifies before showing anything: identity key equals the
+pinned `vault_identity_pubkey_spki_b64` config (unconfigured =
+refuse, fail closed), ecdsa p-256 signature over canonical-json
+manifest, suite exactly `RSA-OAEP-3072-SHA256+AES-256-GCM`,
+fields well-formed (known kinds, no duplicates, bounded count
+and lengths), expiry in the future and within a hard prompt
+window, prompt_id/nonce never seen before (persisted seen-set;
+replay refuses). a prompt that fails any check is refused and
+audited by name; no window opens.
+
+the input window is agent-owned: the same binary, `vault-prompt`
+helper, running in oz's interactive session (the service runs
+in session 0 and cannot show ui; installer registers a logon
+task for the helper). the helper claims a verified pending
+prompt from the service over a loopback-only prompt channel,
+renders name/purpose/recipient/scope/fields plus plain-words
+consequence ("sealed on this machine to <recipient>; only
+<recipient> can open it; relay, deck, and tacitus see
+ciphertext and metadata only; cancel sends nothing"), masked
+inputs, cancel and submit. casu-deck receives a notification
+only (`__vault_fill_prompt {id, title, purpose, expires_at}`
+via relay fan-out): no fields, no values, no input surface, no
+plaintext ever. deck rendering is deck lane; the contract is
+notification-only by construction.
+
+on submit the helper seals in-process exactly as the vault fill
+page does: aes-256-gcm data key, canonical scope as aad,
+payload `{"fields":{...}}`, data key wrapped rsa-oaep sha-256
+to the manifest recipient key. only the ciphertext envelope
+crosses back to the service, which posts it to the manifest
+fill endpoint with the one-time token. plaintext exists only
+in the helper's input controls and memory until sealing, then
+is cleared; it never enters audit, logs, clipboard, relay,
+deck, chat, or disk. audit records prompt id, request id,
+name, recipient, outcome (filled/cancelled/expired/refused),
+never values, tokens, or ciphertext. cancel and timeout are
+first-class outcomes reported to the relay mailbox; cancel
+sends nothing to vault. one prompt window at a time; further
+prompts queue behind it with their expiries visible.
+
+residual risk, named: a process already running in oz's
+session can race the loopback claim or paint a fake window —
+local-session malware is outside this gate, same as it is
+outside the passkey ceremony's. what the design does close:
+relay/deck/chat compromise cannot forge a prompt (vault
+signature + pinned identity), cannot read values (sealed
+in-process), and cannot redirect the seal (recipient key is
+inside the signed manifest). reveal/export prompts are a
+different, step-up-gated surface and are not this.
+
 ### screenshot — gated, not R (amended Dec 14, 2026)
 
 capture a rendered page as a png, primarily so tacitus can verify
@@ -1924,7 +1996,14 @@ be written, mutations refuse (principle 6).
   approves an ssh grant, tacitus connects over tailnet with the
   ephemeral key, expiry removes the key and drops the session,
   audit shows the arc, break-glass key untouched throughout.
-- **phase 4 — second node.** Arch side / MacBook instance, same
+- **phase 4 — vault fill prompt.** oz ruling Dec 31, 2026
+  (section 5): signed vault manifest delivered over relay poll,
+  agent-owned input window in oz's session, deck notification
+  only, seal in-process to recipient, ciphertext to vault.
+  prove: dummy request filled end to end, recipient decrypts,
+  audit/relay/deck carry no plaintext, forged/replayed/expired
+  prompts refuse with no window.
+- **phase 5 — second node.** Arch side / MacBook instance, same
   spec, per-node token and policy. only if phase 1–3 earn it.
 
 ## 11. tests

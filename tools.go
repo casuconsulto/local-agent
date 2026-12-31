@@ -231,6 +231,7 @@ type agent struct {
 	ssh     *sshStore
 	caps    grantCaps
 	approve *approveState
+	vault   *vaultFillState
 	relay   *relayClient // nil when relay unconfigured
 	started time.Time
 
@@ -281,7 +282,7 @@ func newAgent(cfg *config, policy *pathPolicy, audit *auditLog) *agent {
 	}
 	a := &agent{
 		cfg: cfg, policy: policy, audit: audit,
-		grants: newGrantStore(), exec: newExecStore(), ssh: newSSHStore(), caps: caps, approve: newApproveState(cfg),
+		grants: newGrantStore(), exec: newExecStore(), ssh: newSSHStore(), caps: caps, approve: newApproveState(cfg), vault: newVaultFillState(),
 		started: time.Now(), currentVersion: version,
 		healthWindow: updateHealthWindow, exitProcess: os.Exit,
 	}
@@ -660,6 +661,8 @@ func (a *agent) callTool(ctx context.Context, name string, args map[string]any) 
 			"ssh_unavailable_reason": sshUnavailableReason,
 			"approvers":              approvers, "relay_configured": a.relay != nil,
 			"relay_intent_poll_seconds": a.cfg.RelayIntentPollSeconds,
+			"vault_prompt_configured":   a.cfg.VaultIdentityPubkeyB64 != "",
+			"vault_prompts_pending":     a.vaultPendingCount(),
 		}, nil)
 	case "system_info":
 		return read(osSystemInfo(), nil)

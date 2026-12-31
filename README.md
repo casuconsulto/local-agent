@@ -166,6 +166,21 @@ local-agent approve revoke phone
 local-agent approve notify-code           # web-push doorbell subscribe code
 ```
 
+## vault fill prompt
+
+vault secret requests can be filled locally instead of the
+in-chat widget or browser link: the vault-signed manifest
+(recipient key, purpose, fields, scope, expiry inside the
+signature) arrives over the relay poll, the agent verifies it
+against the pinned vault identity, and the same binary's
+`vault-prompt` helper — running in the owner's session via a
+logon task, since the service cannot show ui — opens the
+input window. values are sealed in the helper process to the
+recipient key; only ciphertext crosses back to the service,
+which posts it to vault. casu-deck gets a notification only,
+never fields or values. cancel/timeout send nothing.
+plaintext never enters audit, logs, clipboard, relay, or chat.
+
 ## security model, briefly
 
 - bearer token auth, constant-time compare against a stored sha256

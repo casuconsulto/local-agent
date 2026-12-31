@@ -70,7 +70,8 @@ param(
     [switch]$RotateToken,
     [switch]$SkipStart,
     [string]$SshUser = $env:USERNAME,
-    [switch]$SkipSsh
+    [switch]$SkipSsh,
+    [switch]$SkipVaultPrompt
 )
 
 $ErrorActionPreference = "Stop"
@@ -114,6 +115,11 @@ $svc = Get-Service $ServiceName -ErrorAction SilentlyContinue
 $SyncName = "local-agent-ssh-sync"
 $syncSvc = Get-Service $SyncName -ErrorAction SilentlyContinue
 $syncWasRunning = $syncSvc -and $syncSvc.Status -ne "Stopped"
+# vault-prompt helper runs the same exe in oz's session; stop it
+# too or Copy-Item locks. the logon task restarts it below.
+Get-Process local-agent -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $DestExe } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
 foreach ($name in @($SyncName, $ServiceName)) {
     $s = Get-Service $name -ErrorAction SilentlyContinue
     if ($s -and $s.Status -ne "Stopped") {
@@ -171,8 +177,50 @@ if (-not $SkipSsh) {
     $ensureArgs += @("--ssh-user", $SshUser, "--ssh-managed-dir", $SshManagedDir, "--ssh-trusted-file", $SshTrustedFile)
     if (Test-Path $SshdExe) { $ensureArgs += @("--ssh-sshd-path", $SshdExe) }
 }
+# vault fill prompt (phase 4): pin the vault identity key into
+# config if absent, fetched over https from the vault itself.
+# prompts refuse until pinned; the fingerprint is printed so oz
+# can eyeball it against the vault identity endpoint.
+if (-not $SkipVaultPrompt) {
+    $pinned = $null
+    try {
+        $cfgJson3 = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+        $pinned = $cfgJson3.vault_identity_pubkey_spki_b64
+    } catch { }
+    if (-not $pinned) {
+        try {
+            $identity = Invoke-RestMethod -Uri "https://vault.casuconsulto.click/api/identity" -TimeoutSec 10
+            if ($identity.identity_pubkey_spki_b64) {
+                $pinned = $identity.identity_pubkey_spki_b64
+                $ensureArgs += @("--vault-identity-pubkey", $pinned)
+            }
+        } catch {
+            Write-Warning "could not fetch vault identity; vault fill prompts will refuse until pinned"
+        }
+    }
+    if ($pinned) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $fp = [BitConverter]::ToString($sha.ComputeHash([Convert]::FromBase64String($pinned))).Replace("-", "").ToLower()
+        Write-Host "vault identity pinned: sha256 $fp"
+    }
+}
 & $DestExe @ensureArgs
 if ($LASTEXITCODE -ne 0) { throw "config ensure failed" }
+# logon task: the agent-owned fill window helper in oz's session
+# (the service is session 0 and cannot show ui). limited rights,
+# no stored password, restart on failure.
+if (-not $SkipVaultPrompt) {
+    $taskName = "local-agent-vault-prompt"
+    $action = New-ScheduledTaskAction -Execute $DestExe -Argument "vault-prompt"
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -User $env:USERNAME -RunLevel Limited -Force | Out-Null
+    Write-Host "vault-prompt helper task registered: $taskName (at logon, $env:USERNAME)"
+    if (-not $SkipStart) {
+        Start-ScheduledTask -TaskName $taskName
+        Write-Host "vault-prompt helper started"
+    }
+}
 
 # register or update the service FIRST: the virtual account
 # NT SERVICE\local-agent has no sid to map until the service exists, so
@@ -437,5 +485,5 @@ Write-Host "             verify any time: service_list name=sshd (start_type"
 Write-Host "             automatic), health (ssh_available true)."
 Write-Host "kill switch: $DestExe revoke-all  (grants die, agent back to R)"
 Write-Host "             Stop-Service $ServiceName  (and: tailscale serve --https=443 off)"
-Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; sc.exe delete local-agent-ssh-sync; tailscale serve --https=443 off"
+Write-Host "uninstall: Stop-Service $ServiceName; sc.exe delete $ServiceName; sc.exe delete local-agent-ssh-sync; Unregister-ScheduledTask local-agent-vault-prompt; tailscale serve --https=443 off"
 Write-Host "           audit log and trash stay in $InstallDir unless you purge them yourself."

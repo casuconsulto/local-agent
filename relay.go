@@ -725,6 +725,7 @@ func (r *relayClient) cycle() {
 	// above resolve tracked intents in this same cycle, and a fresh
 	// pickup then sees the true signable list.
 	r.processIntents(note)
+	r.processVaultPrompts(note)
 	r.noteError(firstErr)
 }
 
