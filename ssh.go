@@ -461,8 +461,9 @@ func (a *agent) removeSSHKeyLine(grantID string) (int, error) {
 // --- live grant store: concurrent grants, memory-only ---
 //
 // phase 3.6: live ssh grants are a map by grant id, bounded by
-// the concurrency cap (default 1; oz's signed cap_override
-// raises it to 2..4 until expiry / cap return, queue.go). each
+// the concurrency cap (settings.max_live_ssh, default 64;
+// oz's signed cap_override raises it to 2..256 until expiry /
+// cap return, queue.go). each
 // grant has its own key line, fingerprint, expiry, session-log
 // state, and audit arc. revoke/expiry are fingerprint-scoped:
 // key line removal always scoped to the grant id, session kill
@@ -511,12 +512,18 @@ func (a *agent) clearSSHCapOverride() {
 	a.ssh.capExpires = time.Time{}
 }
 
+// configuredSSHCap is the standing settings cap (default 64),
+// with sshCapDefault as the zero-config fallback.
+func (a *agent) configuredSSHCap() int {
+	if a.cfg.Settings.MaxLiveSSH < 1 {
+		return sshCapDefault
+	}
+	return a.cfg.Settings.MaxLiveSSH
+}
+
 // sshEffectiveCap is the live-grant cap right now.
 func (a *agent) sshEffectiveCapLocked(now time.Time) int {
-	capNow := a.cfg.Settings.MaxLiveSSH
-	if capNow < 1 {
-		capNow = sshCapDefault
-	}
+	capNow := a.configuredSSHCap()
 	if a.ssh.capMax > capNow && now.Before(a.ssh.capExpires) {
 		return a.ssh.capMax
 	}

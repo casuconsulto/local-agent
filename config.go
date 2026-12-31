@@ -96,7 +96,7 @@ type agentSettings struct {
 
 func (s *agentSettings) applyDefaults() {
 	if s.MaxLiveSSH == 0 {
-		s.MaxLiveSSH = 3
+		s.MaxLiveSSH = 64 // oz dec 30: unrealistically high, effectively uncapped
 	}
 	if s.SSHTTLDefaultSeconds == 0 {
 		s.SSHTTLDefaultSeconds = 3600
@@ -108,15 +108,15 @@ func (s *agentSettings) applyDefaults() {
 		s.ProposalExpirySeconds = 900
 	}
 	if s.QueueMaxQueued == 0 {
-		s.QueueMaxQueued = 8
+		s.QueueMaxQueued = 64
 	}
 	if s.QueuedTTLSeconds == 0 {
 		s.QueuedTTLSeconds = 14400
 	}
 }
 func (s agentSettings) validate() error {
-	if s.MaxLiveSSH < 1 || s.MaxLiveSSH > 4 {
-		return errors.New("settings.max_live_ssh out of range (1..4)")
+	if s.MaxLiveSSH < 1 || s.MaxLiveSSH > 256 {
+		return errors.New("settings.max_live_ssh out of range (1..256)")
 	}
 	if s.SSHTTLDefaultSeconds < 60 || s.SSHTTLMaxSeconds < s.SSHTTLDefaultSeconds || s.SSHTTLMaxSeconds > 14400 {
 		return errors.New("settings ssh ttl invalid")
@@ -124,8 +124,8 @@ func (s agentSettings) validate() error {
 	if s.ProposalExpirySeconds < 60 || s.ProposalExpirySeconds > 3600 {
 		return errors.New("settings.proposal_expiry_seconds out of range")
 	}
-	if s.QueueMaxQueued < 1 || s.QueueMaxQueued > 32 {
-		return errors.New("settings.queue_max_queued out of range")
+	if s.QueueMaxQueued < 1 || s.QueueMaxQueued > 256 {
+		return errors.New("settings.queue_max_queued out of range (1..256)")
 	}
 	if s.QueuedTTLSeconds < 300 || s.QueuedTTLSeconds > 86400 {
 		return errors.New("settings.queued_ttl_seconds out of range")

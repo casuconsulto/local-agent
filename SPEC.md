@@ -1339,12 +1339,19 @@ it shouldn't be taking up a signable slot. it's already been
 signed. it should be in a different slot and the signable slot
 should be free" — signing moves signable -> live-grant and the
 signable slot frees immediately for the next queued proposal.
+uncap amendment oz 2026-12-30, exact: "i really think we should
+just remove the cap on ssh grants lol.. or keep one but make it
+unrealistically high" — the cap stays as a bound, set where
+legitimate use never reaches it.
 
 current rule:
 
-- proposals queue fifo in the agent, max 8 queued + 1 signable.
-  one signable (active) proposal at a time across all kinds;
-  queued proposals are not signable, carry no nonce/challenge,
+- proposals queue fifo in the agent, max 64 queued + 1 signable
+  (queue max is settings.queue_max_queued, default 64, range
+  1..256). the 1 signable slot stays explicit and unchanged:
+  one proposal at a time across all kinds carries a nonce/
+  challenge, however high the caps go. queued proposals are
+  not signable, carry no nonce/challenge,
   and expose/issue nothing. when the active proposal resolves
   (approved, denied, expired, refused) the queue head becomes
   signable, gets fresh nonce + 15-minute signable ttl, and
@@ -1364,13 +1371,15 @@ current rule:
   proposal behind a running cooldown (expires_at is the
   cooldown expiry).
 - ssh concurrency cap is a persistent configured setting,
-  default 3 live grants (oz dec 24: "cap permanently 3",
+  default 64 live grants — unrealistically high, effectively
+  uncapped (oz dec 30 amendment above; supersedes oz dec 24
+  "cap permanently 3" as the default). range 1..256,
   configurable in the infra panel — centralized settings:
-  cap, ssh ttl default/max, proposal expiry, queue max,
-  queued ttl; passkey-session-gated writes, agent applies +
-  audits + persists, no override ceremony for the standing
-  number). cap override remains for raises past the
-  configured cap. an ssh proposal
+  cap, ssh ttl default/max, proposal expiry, queue max
+  (default 64, range 1..256), queued ttl; passkey-session-
+  gated writes, agent applies + audits + persists, no
+  override ceremony for the standing number). cap override
+  remains for raises past the configured cap. an ssh proposal
   reaching signable while the cap is full stays queued-head
   blocked (visible as blocked-on-cap, not signable) until a
   live grant ends or oz overrides. other kinds behind it wait
@@ -1380,7 +1389,7 @@ current rule:
   and queued proposals. oz selects one specific queued ssh
   proposal and passkey-signs a canonical `cap_override` object
   {action, id (override request id), admit_request_id,
-  max_live_ssh (2..4), expires_at (<=4h), issued_at, node_id}.
+  max_live_ssh (2..256), expires_at (<=4h), issued_at, node_id}.
   the agent verifies the approver signature, admits that one
   proposal to signable despite the cap, and raises the cap to
   max_live_ssh until the override's signed expiry — regardless
@@ -1393,9 +1402,9 @@ current rule:
   unchanged, and signing it moves it signable -> live grant,
   freeing the signable slot immediately. no agent/api-initiated
   override, no silent flag, no standing raise past the signed
-  expiry: expiry returns cap to 1 automatically, existing
-  grants run to their own expiry (override expiry never kills
-  a live grant; an admitted-but-unapproved proposal demotes
+  expiry: expiry returns cap to the configured settings
+  default automatically, existing grants run to their own
+  expiry (override expiry never kills a live grant; an admitted-but-unapproved proposal demotes
   back to blocked head at expiry, nonce invalidated).
 - concurrent grants: each grant own key line, fingerprint,
   expiry, audit arc. revoke is fingerprint-scoped: key line
@@ -1462,7 +1471,11 @@ message:{kind:"cap_override", cap_override, nonce,
 assertion}}, challenge sha256(canonical || nonce || node_id));
 `proposal_cancel` tool (R is 15) + signed proposal_cancel;
 intent pickup claims into the queue (claim gains status/
-queue_position/blocked_reason). proof: go gate tests
+queue_position/blocked_reason). uncap slice Dec 30, 2026
+(v0.6.5-phase38-uncap): settings defaults max_live_ssh 3 -> 64
+and queue_max_queued 8 -> 64, both validated 1..256, cap
+override max_live_ssh ceiling 4 -> 256 (2..256); the 1 signable
+slot is unchanged. proof: go gate tests
 (queue_test.go) + full suite; approve-page queue view and
 relay queue/override routes are sibling slices, Lenovo install
 + live two-grant drill owed.

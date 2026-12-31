@@ -8,9 +8,11 @@ import (
 )
 
 // proposal queue + ssh cap override (spec section 5, oz ruling
-// Dec 23, 2026): proposals queue fifo in the agent, max 8 queued
-// + 1 signable across all kinds. queued proposals are not
-// signable: no nonce, no challenge, expose/issue nothing. when
+// Dec 23, 2026): proposals queue fifo in the agent, max 64 queued
+// (settings.queue_max_queued default, oz Dec 30, 2026) + 1 signable
+// across all kinds. the 1 signable slot stays: one proposal at a
+// time carries a nonce/challenge, however high the caps go.
+// queued proposals are not signable: no nonce, no challenge, expose/issue nothing. when
 // the signable proposal resolves, the queue head is promoted —
 // fresh nonce, fresh 15-minute signable ttl, grant clock rebuilt
 // at promotion so queue wait consumes neither — and fan-out
@@ -19,8 +21,12 @@ import (
 // queued entry (caller tool, or oz's signed cancel from the
 // page; narrowing never needs the proposal's own ceremony).
 //
-// ssh concurrency cap defaults to 1 live grant. an ssh proposal
-// reaching the head while the cap is full stays queued-head
+// ssh concurrency cap is the persistent settings.max_live_ssh,
+// default 64 live grants (oz Dec 30, 2026: "i really think we
+// should just remove the cap on ssh grants lol.. or keep one but
+// make it unrealistically high") — a bound that exists so runaway
+// issuance still trips something, set where legitimate use never
+// reaches it. an ssh proposal reaching the head while the cap is full stays queued-head
 // blocked-on-cap (visible, not signable) until a live grant ends
 // or oz overrides. other kinds behind it wait fifo; oz may
 // cancel the blocked entry to unblock.
@@ -28,7 +34,7 @@ import (
 // cap override is oz-initiated only, from the approve page queue
 // view: oz selects the blocked head ssh proposal and passkey-
 // signs a canonical cap_override object {action, admit_request_id,
-// expires_at, id, issued_at, max_live_ssh (2..4), node_id}
+// expires_at, id, issued_at, max_live_ssh (2..256), node_id}
 // (alphabetical keys, fixture-pinned in
 // testdata/canonical-fixtures.json cap_override_vectors). the
 // agent verifies the approver signature like any proposal,
@@ -45,9 +51,9 @@ import (
 // signable -> live grant, freeing the signable slot for the
 // next queued proposal immediately. no agent/api-initiated
 // override, no standing raise past the signed expiry: expiry
-// returns the cap to 1 automatically and never kills a live
-// grant; an admitted-but-unapproved proposal whose override
-// lapses demotes back to blocked head (nonce invalidated).
+// returns the cap to the configured settings default
+// automatically and never kills a live grant; an
+// admitted-but-unapproved proposal whose override lapses demotes back to blocked head (nonce invalidated).
 //
 // denial cooldown applies at signing time: a fresh proposal
 // during cooldown still refuses at the gate (as before), and a
@@ -55,10 +61,10 @@ import (
 // ends (blocked_reason "denial-cooldown").
 
 const (
-	queueMaxQueued     = 8
+	queueMaxQueued     = 64 // settings default; live bound is settings.queue_max_queued
 	queuedProposalTTL  = 4 * time.Hour
-	sshCapDefault      = 1
-	capOverrideMaxLive = 4
+	sshCapDefault      = 1 // zero-config fallback only; settings default is 64
+	capOverrideMaxLive = 256
 	capOverrideMaxTTL  = 4 * time.Hour
 	// capOverrideFreshness bounds issued_at age: the page builds
 	// the object at tap time, so a stale signed override
@@ -88,7 +94,7 @@ type capOverride struct {
 	ExpiresAt      time.Time `json:"expires_at"`
 	ID             string    `json:"id"` // override request id, page-generated
 	IssuedAt       time.Time `json:"issued_at"`
-	MaxLiveSSH     int       `json:"max_live_ssh"` // 2..4
+	MaxLiveSSH     int       `json:"max_live_ssh"` // 2..256
 	NodeID         string    `json:"node_id"`
 }
 
@@ -173,7 +179,8 @@ func (p *pendingProposal) title() string {
 }
 
 // effectiveSSHCapLocked is the live-grant cap right now: the
-// override's max while an override is live, else the default 1.
+// override's max while an override is live, else the configured
+// settings cap (default 64).
 // caller holds approve.mu; override expiry is swept by
 // sweepOverrideLocked before this is trusted for promotion.
 func (a *agent) effectiveSSHCapLocked(now time.Time) int {
@@ -605,7 +612,7 @@ func (a *agent) sweepOverrideLocked(now time.Time) {
 	a.audit.append(auditEntry{
 		Event: "cap_override_expired", Caller: "local-agent", Result: "ok",
 		Reason: fmt.Sprintf("ssh cap override %s expired; cap returns to %d (live grants run to their own expiry)",
-			ov.override.ID, sshCapDefault),
+			ov.override.ID, a.configuredSSHCap()),
 		Args: map[string]any{
 			"override_id": ov.override.ID, "admit_request_id": ov.override.AdmitRequestID,
 			"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,
@@ -1019,7 +1026,7 @@ func (a *agent) cancelAllProposalsLocked(caller, reason string, now time.Time) [
 		a.clearSSHCapOverride()
 		a.audit.append(auditEntry{
 			Event: "cap_returned", Caller: caller, Result: "ok",
-			Reason: fmt.Sprintf("ssh cap returns to %d: revoke-all ended override %s", sshCapDefault, ov.override.ID),
+			Reason: fmt.Sprintf("ssh cap returns to %d: revoke-all ended override %s", a.configuredSSHCap(), ov.override.ID),
 			Args: map[string]any{
 				"override_id": ov.override.ID, "admit_request_id": ov.override.AdmitRequestID,
 				"max_live_ssh": ov.override.MaxLiveSSH, "key_name": ov.keyName,

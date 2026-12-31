@@ -175,8 +175,9 @@ import (
 //	       (a bare json array of the same objects is also accepted).
 //	       FIFO by created_at. the agent claims at most one intent
 //	       per cycle, into the proposal queue (phase 3.6: 1
-//	       signable + 8 queued fifo across kinds) even while a
-//	       proposal is signable; only a full queue, denial
+//	       signable + queued fifo across kinds,
+//	       queue_max_queued default 64) even while a proposal
+//	       is signable; only a full queue, denial
 //	       cooldown, or rate limit leaves intents at the api.
 //	       claim body gains status (pending|queued|blocked),
 //	       queue_position, blocked_reason; proposal_expires_at
@@ -1343,10 +1344,10 @@ func (r *relayClient) processIntents(note func(error)) {
 
 		// eligible head: claims into the proposal queue (phase
 		// 3.6) even while another proposal is signable; only a
-		// full queue (8 queued) leaves intents at the api.
+		// full queue (queue_max_queued, default 64) leaves intents at the api.
 		if r.agent.proposalQueueFull() {
 			t := r.trackIntent(intent.IntentID)
-			reason := "proposal queue full (8 queued); intent left at the api"
+			reason := fmt.Sprintf("proposal queue full (%d queued); intent left at the api", r.agent.cfg.Settings.QueueMaxQueued)
 			if t.deferredReason != reason {
 				t.deferredReason = reason
 				r.agent.audit.append(auditEntry{

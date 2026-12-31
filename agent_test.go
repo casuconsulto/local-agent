@@ -44,7 +44,8 @@ func newTestRig(t *testing.T) *testRig {
 	cfg.configDir = configDir
 	cfg.configPath = filepath.Join(configDir, "config.json")
 	cfg.applyDefaults()
-	cfg.Settings.MaxLiveSSH = 1 // cap mechanics tests; production default 3
+	cfg.Settings.MaxLiveSSH = 1     // cap mechanics tests; production default 64
+	cfg.Settings.QueueMaxQueued = 8 // queue-full mechanics tests; production default 64
 	cfg.AuditPath = filepath.Join(configDir, "audit.jsonl")
 	policy, err := newPathPolicy(cfg)
 	if err != nil {

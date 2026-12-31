@@ -330,7 +330,7 @@ func TestSSHCapBlockedOverrideAdmission(t *testing.T) {
 	for name, ov := range map[string]*capOverride{
 		"wrong admit": mkOverride("ov-wrong", behind["request_id"].(string), 2, now, now.Add(time.Hour)),
 		"max 1":       mkOverride("ov-max1", blockedID, 1, now, now.Add(time.Hour)),
-		"max 5":       mkOverride("ov-max5", blockedID, 5, now, now.Add(time.Hour)),
+		"max 257":     mkOverride("ov-max257", blockedID, 257, now, now.Add(time.Hour)),
 		"stale":       mkOverride("ov-stale", blockedID, 2, now.Add(-time.Hour), now.Add(time.Hour)),
 		"too long":    mkOverride("ov-long", blockedID, 2, now, now.Add(5*time.Hour)),
 	} {
@@ -982,5 +982,83 @@ func TestCapOverridePersistsAndSignableFrees(t *testing.T) {
 	}
 	if !hasAuditEvent(auditEvents(t, rig), "cap_returned") {
 		t.Fatal("revoke-all cap return not audited")
+	}
+}
+
+// oz Dec 30, 2026 uncap: "i really think we should just remove
+// the cap on ssh grants lol.. or keep one but make it
+// unrealistically high" — defaults 64/64, both settings
+// validated 1..256, cap override ceiling 256. the 1 signable
+// slot is untouched (queue mechanics tests pin cap 1 / queue 8
+// in the rig; production defaults are asserted here).
+func TestUncapDefaultsAndRanges(t *testing.T) {
+	var s agentSettings
+	s.applyDefaults()
+	if s.MaxLiveSSH != 64 || s.QueueMaxQueued != 64 {
+		t.Fatalf("defaults max_live_ssh=%d queue_max_queued=%d, want 64/64", s.MaxLiveSSH, s.QueueMaxQueued)
+	}
+	if err := s.validate(); err != nil {
+		t.Fatalf("default settings invalid: %v", err)
+	}
+	for _, v := range []int{1, 64, 256} {
+		s.MaxLiveSSH, s.QueueMaxQueued = v, v
+		if err := s.validate(); err != nil {
+			t.Fatalf("settings %d/%d refused: %v", v, v, err)
+		}
+	}
+	for _, v := range []int{-1, 257} {
+		s.MaxLiveSSH, s.QueueMaxQueued = v, 64
+		if err := s.validate(); err == nil {
+			t.Fatalf("max_live_ssh %d accepted", v)
+		}
+		s.MaxLiveSSH, s.QueueMaxQueued = 64, v
+		if err := s.validate(); err == nil {
+			t.Fatalf("queue_max_queued %d accepted", v)
+		}
+	}
+	if capOverrideMaxLive != 256 {
+		t.Fatalf("capOverrideMaxLive = %d, want 256", capOverrideMaxLive)
+	}
+}
+
+// a signed cap override past the old ceiling of 4 is accepted
+// end to end (validation, signature, admission), not just
+// range-checked: max_live_ssh 65 admits the blocked head and
+// the effective cap becomes 65 until the signed expiry.
+func TestCapOverrideAboveOldCeiling(t *testing.T) {
+	rig := newTestRig(t) // rig pins cap 1 for mechanics
+	enableSSH(t, rig)
+	auth := newTestAuthenticator(t, -7)
+	enrollKey(t, rig, auth, "phone")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	resetProposalRate(rig)
+	if _, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t))); err != nil {
+		t.Fatal(err)
+	}
+	approveSSHProposal(t, rig, auth) // live 1, cap 1
+
+	resetProposalRate(rig)
+	blocked, err := rig.agent.proposeSSH(sshReq(rig, testSSHKey(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked["status"] != "blocked" {
+		t.Fatalf("blocked view: %v", blocked)
+	}
+	ov := &capOverride{
+		Action: "cap_override", AdmitRequestID: blocked["request_id"].(string),
+		ID: "ov-uncap", IssuedAt: now, ExpiresAt: now.Add(2 * time.Hour),
+		MaxLiveSSH: 65, NodeID: rig.agent.cfg.NodeName,
+	}
+	if _, err := rig.agent.processSignedMessage(overrideMessage(t, rig, auth, ov), "relay"); err != nil {
+		t.Fatalf("override max_live_ssh 65 refused: %v", err)
+	}
+	if capNow := rig.agent.sshEffectiveCap(time.Now()); capNow != 65 {
+		t.Fatalf("cap = %d, want 65", capNow)
+	}
+	approveSSHProposal(t, rig, auth) // admitted proposal signs -> live
+	if got := len(rig.agent.liveSSHGrants()); got != 2 {
+		t.Fatalf("live = %d, want 2", got)
 	}
 }

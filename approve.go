@@ -313,7 +313,7 @@ type approveState struct {
 	mu                sync.Mutex
 	now               func() time.Time
 	pending           *pendingProposal   // the one signable proposal, across kinds
-	queue             []*pendingProposal // fifo, max 8, no nonces (queue.go)
+	queue             []*pendingProposal // fifo, settings-bounded (default 64), no nonces (queue.go)
 	override          *capOverrideState  // live ssh cap override, if any
 	burnedOverrideIDs map[string]time.Time
 	outcome           *proposalOutcome
@@ -458,7 +458,7 @@ func (a *agent) forgetIntentOutcome(requestID string) {
 }
 
 // proposalQueueFull reports whether a new proposal could not
-// even queue (8 queued; a signable proposal does not block
+// even queue (queue_max_queued reached; a signable proposal does not block
 // queueing). intent pickup leaves intents at the api while the
 // queue is full, and claims into the queue otherwise.
 func (a *agent) proposalQueueFull() bool {
